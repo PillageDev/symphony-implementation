@@ -1,0 +1,1353 @@
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::{
+    sync::{Notify, watch},
+    task::{Id, JoinSet},
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    agent::TokenUsage,
+    config::Config,
+    ledger::{Ledger, UsageTotals},
+    tracker::{Issue, Tracker, TrackerError, contains_state, normalize_name},
+    worker::{Monitor, Worker},
+    workspace::Workspace,
+};
+
+const CONTINUE_DELAY: Duration = Duration::from_secs(1);
+const MAX_HISTORY: usize = 128;
+const MAX_EVENTS: usize = 80;
+const QUEUE_DISPLAY_LIMIT: usize = 40;
+const IDLE_QUEUE_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+pub struct Snapshot {
+    pub state: Value,
+    pub issues: HashMap<String, Value>,
+}
+
+#[derive(Default)]
+pub struct Refresh {
+    pending: AtomicBool,
+    changed: Notify,
+}
+
+impl Refresh {
+    pub fn queue(&self) -> bool {
+        let coalesced = self.pending.swap(true, AtomicOrdering::AcqRel);
+        self.changed.notify_one();
+        coalesced
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct Activity {
+    at: DateTime<Utc>,
+    event: String,
+    message: String,
+    issue_identifier: Option<String>,
+}
+
+struct Running {
+    issue: Issue,
+    original_config: Arc<Config>,
+    attempt: Option<u32>,
+    cancel: CancellationToken,
+    monitor: Monitor,
+    started_at: DateTime<Utc>,
+    started: Instant,
+    last_activity: Option<Instant>,
+    last_event: Option<Activity>,
+    session_id: Option<String>,
+    pid: Option<u32>,
+    workspace: Option<PathBuf>,
+    usage: TokenUsage,
+    turn_count: u32,
+    stop: Option<Stop>,
+}
+
+enum Stop {
+    Terminal,
+    Released,
+    Stalled,
+    Budget,
+    Shutdown,
+}
+
+struct Retry {
+    issue: Issue,
+    workspace_config: Arc<Config>,
+    attempt: u32,
+    due: Instant,
+    due_at: DateTime<Utc>,
+    error: Option<String>,
+}
+
+struct KnownIssue {
+    issue: Issue,
+    workspace: Option<PathBuf>,
+    attempts: u32,
+    retry_attempt: Option<u32>,
+    status: &'static str,
+    last_error: Option<String>,
+    events: VecDeque<Activity>,
+}
+
+#[derive(Serialize)]
+struct QueueIssue {
+    issue_id: String,
+    issue_identifier: String,
+    issue_title: String,
+    issue_url: Option<String>,
+    state: String,
+    priority: Option<i64>,
+}
+
+impl From<&Issue> for QueueIssue {
+    fn from(issue: &Issue) -> Self {
+        Self {
+            issue_id: issue.id.clone(),
+            issue_identifier: issue.identifier.clone(),
+            issue_title: issue.title.clone(),
+            issue_url: issue.url.clone(),
+            state: issue.state.clone(),
+            priority: issue.priority,
+        }
+    }
+}
+
+struct CandidateSnapshot {
+    captured_at: DateTime<Utc>,
+    captured: Instant,
+    issues: Vec<QueueIssue>,
+}
+
+struct RunMinute {
+    index: u64,
+    started: u64,
+    ended: u64,
+}
+
+struct RunFlow {
+    since: Instant,
+    minutes: VecDeque<RunMinute>,
+}
+
+impl RunFlow {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            minutes: VecDeque::new(),
+        }
+    }
+
+    fn record(&mut self, started: bool) {
+        let index = self.since.elapsed().as_secs() / 60;
+        if self
+            .minutes
+            .back()
+            .is_none_or(|minute| minute.index != index)
+        {
+            self.minutes.retain(|minute| index - minute.index < 60);
+            self.minutes.push_back(RunMinute {
+                index,
+                started: 0,
+                ended: 0,
+            });
+        }
+        if let Some(minute) = self.minutes.back_mut() {
+            if started {
+                minute.started += 1;
+            } else {
+                minute.ended += 1;
+            }
+        }
+    }
+
+    fn view(&self) -> Value {
+        let age = self.since.elapsed().as_secs();
+        let index = age / 60;
+        let (started, ended) = self
+            .minutes
+            .iter()
+            .filter(|minute| index - minute.index < 60)
+            .fold((0u64, 0u64), |(started, ended), minute| {
+                (started + minute.started, ended + minute.ended)
+            });
+        json!({ "started": started, "ended": ended, "window_seconds": age.min(3600) })
+    }
+}
+
+enum TrackerJob {
+    Startup(u64, Result<(), TrackerError>),
+    Reconcile(u64, Vec<String>, Result<Vec<Issue>, TrackerError>),
+    Candidates(u64, Result<Vec<Issue>, TrackerError>),
+    DispatchRefresh(u64, Vec<String>, Result<Vec<Issue>, TrackerError>),
+    Retries(u64, Vec<String>, Result<Vec<Issue>, TrackerError>),
+}
+
+pub struct Orchestrator {
+    config: Arc<Config>,
+    tracker: Tracker,
+    workflow: PathBuf,
+    source: Option<String>,
+    revision: u64,
+    running: HashMap<String, Running>,
+    retries: HashMap<String, Retry>,
+    cleaning: HashSet<String>,
+    candidates: Option<CandidateSnapshot>,
+    flow: RunFlow,
+    history: HashMap<String, KnownIssue>,
+    history_order: VecDeque<String>,
+    events: VecDeque<Activity>,
+    workers: JoinSet<(String, Result<()>)>,
+    worker_ids: HashMap<Id, String>,
+    tracker_jobs: JoinSet<TrackerJob>,
+    cleanup_jobs: JoinSet<String>,
+    cleanup_ids: HashMap<Id, String>,
+    monitor_signal: Arc<Notify>,
+    snapshots: watch::Sender<Arc<Snapshot>>,
+    refresh: Arc<Refresh>,
+    next_poll: Instant,
+    last_poll_at: Option<DateTime<Utc>>,
+    poll_error: Option<String>,
+    reload_error: Option<String>,
+    ledger_error: Option<String>,
+    ledger: Ledger,
+    totals: UsageTotals,
+    ledger_dirty: bool,
+    rate_limits: Option<(DateTime<Utc>, Value)>,
+    shutting_down: bool,
+}
+
+impl Orchestrator {
+    pub fn new(
+        config: Arc<Config>,
+        workflow: PathBuf,
+        source: String,
+        snapshots: watch::Sender<Arc<Snapshot>>,
+        refresh: Arc<Refresh>,
+    ) -> Result<Self> {
+        let client = Tracker::client()?;
+        let tracker = Tracker::new(client.clone(), config.clone());
+        let (ledger, totals) = Ledger::open(&config.workspace.root)?;
+        Ok(Self {
+            config,
+            tracker,
+            workflow,
+            source: Some(source),
+            revision: 0,
+            running: HashMap::new(),
+            retries: HashMap::new(),
+            cleaning: HashSet::new(),
+            candidates: None,
+            flow: RunFlow::new(),
+            history: HashMap::new(),
+            history_order: VecDeque::new(),
+            events: VecDeque::new(),
+            workers: JoinSet::new(),
+            worker_ids: HashMap::new(),
+            tracker_jobs: JoinSet::new(),
+            cleanup_jobs: JoinSet::new(),
+            cleanup_ids: HashMap::new(),
+            monitor_signal: Arc::default(),
+            snapshots,
+            refresh,
+            next_poll: Instant::now(),
+            last_poll_at: None,
+            poll_error: None,
+            reload_error: None,
+            ledger_error: None,
+            ledger,
+            totals,
+            ledger_dirty: false,
+            rate_limits: None,
+            shutting_down: false,
+        })
+    }
+
+    pub async fn run(mut self, shutdown: CancellationToken) -> Result<()> {
+        self.sweep_on_startup();
+        self.publish();
+        let mut maintenance = tokio::time::interval(Duration::from_millis(200));
+        maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut reload = tokio::time::interval(Duration::from_secs(1));
+        reload.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut checkpoint = tokio::time::interval(Duration::from_secs(2));
+        checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next_snapshot = Instant::now();
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                Some(done) = self.workers.join_next_with_id() => self.worker_done(done),
+                Some(result) = self.tracker_jobs.join_next() => self.tracker_done(result),
+                Some(result) = self.cleanup_jobs.join_next_with_id() => self.cleanup_done(result),
+                _ = reload.tick() => self.reload(),
+                _ = checkpoint.tick() => self.checkpoint(),
+                _ = self.refresh.changed.notified() => {},
+                _ = self.monitor_signal.notified() => {},
+                _ = maintenance.tick() => {},
+            }
+            self.collect_telemetry();
+            self.enforce_budgets_and_stalls();
+            self.schedule();
+            if Instant::now() >= next_snapshot {
+                self.publish();
+                next_snapshot = Instant::now() + Duration::from_millis(500);
+            }
+        }
+        self.shutting_down = true;
+        self.tracker_jobs.shutdown().await;
+        self.cleanup_jobs.shutdown().await;
+        for entry in self.running.values_mut() {
+            stop(entry, Stop::Shutdown);
+        }
+        let drain = async {
+            while let Some(done) = self.workers.join_next_with_id().await {
+                self.worker_done(done);
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(20), drain)
+            .await
+            .is_err()
+        {
+            self.collect_telemetry();
+            for entry in self.running.values() {
+                self.flow.record(false);
+                self.totals.seconds_running += entry.started.elapsed().as_secs_f64();
+            }
+            self.ledger_dirty = true;
+            self.workers.shutdown().await;
+        }
+        self.ledger
+            .save(self.totals)
+            .context("could not write final usage totals")?;
+        Ok(())
+    }
+
+    fn schedule(&mut self) {
+        if !self.tracker_jobs.is_empty() {
+            return;
+        }
+        if self.refresh.pending.swap(false, AtomicOrdering::AcqRel) {
+            self.next_poll = Instant::now();
+        }
+        let now = Instant::now();
+        let tracker = self.tracker.clone();
+        let revision = self.revision;
+        if now >= self.next_poll {
+            let ids: Vec<_> = self
+                .running
+                .iter()
+                .filter(|(_, entry)| !matches!(entry.stop, Some(Stop::Terminal | Stop::Released)))
+                .map(|(id, _)| id.clone())
+                .collect();
+            self.tracker_jobs.spawn(async move {
+                let result = tracker.fetch_issues_by_ids(&ids).await;
+                TrackerJob::Reconcile(revision, ids, result)
+            });
+            return;
+        }
+        let ids: Vec<_> = self
+            .retries
+            .iter()
+            .filter(|(id, entry)| entry.due <= now && !self.cleaning.contains(*id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !ids.is_empty() {
+            self.tracker_jobs.spawn(async move {
+                let result = tracker.fetch_issues_by_ids(&ids).await;
+                TrackerJob::Retries(revision, ids, result)
+            });
+        }
+    }
+
+    fn sweep_on_startup(&mut self) {
+        let config = self.config.clone();
+        let tracker = self.tracker.clone();
+        let revision = self.revision;
+        self.tracker_jobs.spawn(async move {
+            let result = async {
+                let issues = tracker
+                    .fetch_issues_by_states(&config.tracker.terminal_states)
+                    .await?;
+                for issue in issues {
+                    if let Err(error) =
+                        Workspace::remove(&config, &issue.id, &issue.identifier).await
+                    {
+                        tracing::warn!(issue_id = %issue.id, issue_identifier = %issue.identifier,
+                            %error, "Startup workspace cleanup failed");
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            TrackerJob::Startup(revision, result)
+        });
+    }
+
+    fn tracker_done(&mut self, result: Result<TrackerJob, tokio::task::JoinError>) {
+        let job = match result {
+            Ok(job) => job,
+            Err(error) if error.is_cancelled() => return,
+            Err(_) => {
+                self.poll_error = Some("Tracker job stopped unexpectedly".into());
+                self.schedule_poll();
+                return;
+            }
+        };
+        self.collect_telemetry();
+        self.enforce_budgets_and_stalls();
+        match job {
+            TrackerJob::Startup(revision, result) if revision == self.revision => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "Could not sweep terminal workspaces at startup");
+                }
+                self.next_poll = Instant::now();
+            }
+            TrackerJob::Reconcile(revision, ids, result) if revision == self.revision => {
+                self.poll_error = None;
+                match result {
+                    Ok(issues) => self.reconcile(ids, issues),
+                    Err(error) => self.poll_failed("Reconciliation", error),
+                }
+                self.reload();
+                if revision != self.revision {
+                    return;
+                }
+                if let Err(error) = self.config.validate_dispatch() {
+                    self.poll_failed("Dispatch preflight", error);
+                    self.schedule_poll();
+                    return;
+                }
+                if self.reload_error.is_some()
+                    || (!self.has_global_capacity() && self.queue_recent())
+                {
+                    self.finish_poll();
+                    return;
+                }
+                let tracker = self.tracker.clone();
+                let config = self.config.clone();
+                self.tracker_jobs.spawn(async move {
+                    TrackerJob::Candidates(
+                        revision,
+                        tracker
+                            .fetch_issues_by_states(&config.tracker.active_states)
+                            .await,
+                    )
+                });
+            }
+            TrackerJob::Candidates(revision, result) if revision == self.revision => match result {
+                Ok(issues) => self.refresh_candidates(revision, issues),
+                Err(error) => {
+                    self.poll_failed("Candidate poll", error);
+                    self.finish_poll();
+                }
+            },
+            TrackerJob::DispatchRefresh(revision, ids, result) if revision == self.revision => {
+                self.reload();
+                if revision != self.revision {
+                    return;
+                }
+                match result {
+                    Ok(mut issues) => {
+                        if let Some(queue) = self.candidates.as_mut() {
+                            queue.issues.retain(|row| {
+                                !ids.contains(&row.issue_id)
+                                    || issues.iter().any(|issue| {
+                                        issue.id == row.issue_id && is_runnable(&self.config, issue)
+                                    })
+                            });
+                        }
+                        issues.sort_by(dispatch_order);
+                        for issue in issues {
+                            if !self.has_global_capacity() {
+                                break;
+                            }
+                            if is_runnable(&self.config, &issue)
+                                && !self.is_claimed(&issue)
+                                && self.has_state_capacity(&issue.state)
+                            {
+                                self.dispatch(issue, None);
+                            }
+                        }
+                    }
+                    Err(error) => self.poll_failed("Candidate ID refresh", error),
+                }
+                self.finish_poll();
+            }
+            TrackerJob::Retries(revision, ids, result) if revision == self.revision => {
+                self.process_retries(ids, result);
+            }
+            _ => {}
+        }
+    }
+
+    fn queue_recent(&self) -> bool {
+        self.candidates
+            .as_ref()
+            .is_some_and(|queue| queue.captured.elapsed() < IDLE_QUEUE_INTERVAL)
+    }
+
+    fn refresh_candidates(&mut self, revision: u64, mut issues: Vec<Issue>) {
+        issues.retain(|issue| is_runnable(&self.config, issue) && !self.is_claimed(issue));
+        issues.sort_by(dispatch_order);
+        self.candidates = Some(CandidateSnapshot {
+            captured_at: Utc::now(),
+            captured: Instant::now(),
+            issues: issues.iter().map(QueueIssue::from).collect(),
+        });
+        if !self.has_global_capacity() {
+            self.finish_poll();
+            return;
+        }
+        let global_slots = self
+            .config
+            .agent
+            .max_concurrent_agents
+            .saturating_sub(self.running.len());
+        let mut states = HashMap::new();
+        let mut ids = Vec::new();
+        for issue in issues {
+            let slots = states
+                .entry(normalize_name(&issue.state))
+                .or_insert_with(|| self.state_slots(&issue.state));
+            if *slots == 0 {
+                continue;
+            }
+            *slots -= 1;
+            ids.push(issue.id);
+            if ids.len() == global_slots {
+                break;
+            }
+        }
+        if ids.is_empty() {
+            self.finish_poll();
+        } else {
+            let tracker = self.tracker.clone();
+            self.tracker_jobs.spawn(async move {
+                let result = tracker.fetch_issues_by_ids(&ids).await;
+                TrackerJob::DispatchRefresh(revision, ids, result)
+            });
+        }
+    }
+
+    fn reconcile(&mut self, ids: Vec<String>, issues: Vec<Issue>) {
+        let mut found: HashMap<_, _> = issues
+            .into_iter()
+            .map(|issue| (issue.id.clone(), issue))
+            .collect();
+        for id in ids {
+            let Some(entry) = self.running.get_mut(&id) else {
+                continue;
+            };
+            if let Some(issue) = found.remove(&id) {
+                let terminal = contains_state(&self.config.tracker.terminal_states, &issue.state);
+                let runnable = is_runnable(&self.config, &issue);
+                entry.issue = issue;
+                if terminal {
+                    stop(entry, Stop::Terminal);
+                } else if !runnable {
+                    stop(entry, Stop::Released);
+                }
+            } else {
+                stop(entry, Stop::Released);
+            }
+        }
+    }
+
+    fn process_retries(&mut self, ids: Vec<String>, result: Result<Vec<Issue>, TrackerError>) {
+        let mut found: HashMap<_, _> = match result {
+            Ok(issues) => issues
+                .into_iter()
+                .map(|issue| (issue.id.clone(), issue))
+                .collect(),
+            Err(error) => {
+                self.poll_failed("Retry refresh", error);
+                for id in ids {
+                    if let Some(retry) = self.retries.remove(&id) {
+                        self.retry(
+                            retry.issue,
+                            retry.workspace_config,
+                            retry.attempt.saturating_add(1),
+                            Some("Retry refresh failed".into()),
+                        );
+                    }
+                }
+                return;
+            }
+        };
+        let mut due: Vec<_> = ids
+            .into_iter()
+            .filter_map(|id| self.retries.remove(&id))
+            .collect();
+        due.sort_by(|left, right| {
+            dispatch_order(
+                found.get(&left.issue.id).unwrap_or(&left.issue),
+                found.get(&right.issue.id).unwrap_or(&right.issue),
+            )
+        });
+        for retry in due {
+            let Some(issue) = found.remove(&retry.issue.id) else {
+                self.release(&retry.issue, "Issue is no longer visible");
+                continue;
+            };
+            if contains_state(&self.config.tracker.terminal_states, &issue.state) {
+                self.cleanup(issue.clone(), retry.workspace_config);
+                self.release(&issue, "Issue reached a terminal state");
+            } else if !is_runnable(&self.config, &issue) {
+                self.release(&issue, "Issue is no longer eligible");
+            } else if self.has_global_capacity()
+                && self.has_state_capacity(&issue.state)
+                && !self.is_claimed(&issue)
+            {
+                self.dispatch(issue, Some(retry.attempt));
+            } else {
+                self.retry(
+                    issue,
+                    retry.workspace_config,
+                    retry.attempt.saturating_add(1),
+                    Some(
+                        self.budget_error()
+                            .unwrap_or(if self.reload_error.is_some() {
+                                "Waiting for a valid workflow"
+                            } else {
+                                "No available orchestrator slots"
+                            })
+                            .into(),
+                    ),
+                );
+            }
+        }
+    }
+
+    fn dispatch(&mut self, issue: Issue, attempt: Option<u32>) {
+        let id = issue.id.clone();
+        let monitor = Monitor::new(self.monitor_signal.clone());
+        let cancel = CancellationToken::new();
+        let worker = Worker {
+            issue: issue.clone(),
+            attempt,
+            config: self.config.clone(),
+            tracker: self.tracker.clone(),
+            cancel: cancel.clone(),
+            monitor: monitor.clone(),
+        };
+        let work_id = id.clone();
+        let task = self
+            .workers
+            .spawn(async move { (work_id, worker.run().await) });
+        self.worker_ids.insert(task.id(), id.clone());
+        self.flow.record(true);
+        if let Some(queue) = self.candidates.as_mut() {
+            queue.issues.retain(|candidate| candidate.issue_id != id);
+        }
+        self.running.insert(
+            id.clone(),
+            Running {
+                issue: issue.clone(),
+                attempt,
+                monitor,
+                cancel,
+                original_config: self.config.clone(),
+                started: Instant::now(),
+                started_at: Utc::now(),
+                last_activity: None,
+                last_event: None,
+                session_id: None,
+                pid: None,
+                workspace: None,
+                usage: TokenUsage::default(),
+                turn_count: 0,
+                stop: None,
+            },
+        );
+        let known = self.known(&issue);
+        known.status = "running";
+        known.attempts = known.attempts.saturating_add(1);
+        known.retry_attempt = attempt;
+        known.last_error = None;
+        self.record(&issue, "attempt_started", "Preparing workspace");
+    }
+
+    fn worker_done(&mut self, result: Result<(Id, (String, Result<()>)), tokio::task::JoinError>) {
+        let (id, result) = match result {
+            Ok((task, (issue, result))) => {
+                self.worker_ids.remove(&task);
+                (issue, result.map_err(|error| error.to_string()))
+            }
+            Err(error) => {
+                let Some(issue) = self.worker_ids.remove(&error.id()) else {
+                    return;
+                };
+                (issue, Err("Worker task stopped unexpectedly".into()))
+            }
+        };
+        self.collect_telemetry();
+        let Some(entry) = self.running.remove(&id) else {
+            return;
+        };
+        self.totals.seconds_running += entry.started.elapsed().as_secs_f64();
+        self.ledger_dirty = true;
+        if self.shutting_down {
+            return;
+        }
+        let issue = entry.issue;
+        if !matches!(entry.stop, Some(Stop::Released))
+            && contains_state(&self.config.tracker.terminal_states, &issue.state)
+        {
+            self.cleanup(issue.clone(), entry.original_config);
+            self.release(&issue, "Issue reached a terminal state");
+            return;
+        }
+        let failure = match entry.stop {
+            Some(Stop::Terminal) => {
+                self.cleanup(issue.clone(), entry.original_config);
+                self.release(&issue, "Issue reached a terminal state");
+                return;
+            }
+            Some(Stop::Released) => {
+                self.release(&issue, "Issue is no longer eligible");
+                return;
+            }
+            Some(Stop::Stalled) => Some("Agent inactivity timeout".into()),
+            Some(Stop::Budget) => Some("Token budget reached".into()),
+            Some(Stop::Shutdown) => return,
+            None => result.err(),
+        };
+        let failure = failure.or_else(|| {
+            entry
+                .original_config
+                .agent
+                .max_tokens_per_run
+                .filter(|limit| entry.usage.total_tokens >= *limit)
+                .map(|_| "Per-run token budget reached".into())
+        });
+        let attempt = if failure.is_some() {
+            entry.attempt.unwrap_or(0).saturating_add(1)
+        } else {
+            1
+        };
+        self.retry(issue, entry.original_config, attempt, failure);
+    }
+
+    fn retry(
+        &mut self,
+        issue: Issue,
+        workspace_config: Arc<Config>,
+        attempt: u32,
+        error: Option<String>,
+    ) {
+        let delay = if error.is_some() {
+            let power = attempt.saturating_sub(1).min(63);
+            Duration::from_millis(
+                10_000u64
+                    .saturating_mul(1u64 << power)
+                    .min(self.config.agent.max_retry_backoff_ms),
+            )
+        } else {
+            CONTINUE_DELAY
+        };
+        let error = error.map(|error| self.redact(error));
+        let known = self.known(&issue);
+        known.status = "retrying";
+        known.retry_attempt = Some(attempt);
+        known.last_error = error.clone();
+        self.record(
+            &issue,
+            "retry_scheduled",
+            error.as_deref().unwrap_or("Continuation queued"),
+        );
+        self.retries.insert(
+            issue.id.clone(),
+            Retry {
+                due: Instant::now() + delay,
+                due_at: Utc::now()
+                    .checked_add_signed(TimeDelta::from_std(delay).unwrap_or(TimeDelta::MAX))
+                    .unwrap_or(DateTime::<Utc>::MAX_UTC),
+                issue,
+                workspace_config,
+                attempt,
+                error,
+            },
+        );
+    }
+
+    fn release(&mut self, issue: &Issue, message: &str) {
+        let known = self.known(issue);
+        known.status = "released";
+        known.retry_attempt = None;
+        self.record(issue, "issue_released", message);
+        self.trim_history();
+    }
+
+    fn cleanup(&mut self, issue: Issue, config: Arc<Config>) {
+        if !self.cleaning.insert(issue.id.clone()) {
+            return;
+        }
+        let id = issue.id.clone();
+        let task = self.cleanup_jobs.spawn(async move {
+            if let Err(error) = Workspace::remove(&config, &issue.id, &issue.identifier).await {
+                tracing::warn!(issue_id = %issue.id, issue_identifier = %issue.identifier,
+                    %error, "Terminal workspace cleanup failed");
+            }
+            issue.id
+        });
+        self.cleanup_ids.insert(task.id(), id);
+    }
+
+    fn cleanup_done(&mut self, result: Result<(Id, String), tokio::task::JoinError>) {
+        let id = match result {
+            Ok((task, issue)) => {
+                self.cleanup_ids.remove(&task);
+                Some(issue)
+            }
+            Err(error) => self.cleanup_ids.remove(&error.id()),
+        };
+        if let Some(id) = id {
+            self.cleaning.remove(&id);
+        }
+    }
+
+    fn collect_telemetry(&mut self) {
+        self.roll_budget_day();
+        let mut activity = Vec::new();
+        for entry in self.running.values_mut() {
+            let mut data = entry
+                .monitor
+                .telemetry
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(workspace) = data.workspace.take() {
+                activity.push((entry.issue.clone(), None, Some(workspace.clone())));
+                entry.workspace = Some(workspace);
+            }
+            if let Some(issue) = data.latest_issue.take()
+                && entry.stop.is_none()
+                && issue.updated_at >= entry.issue.updated_at
+            {
+                entry.issue = issue;
+            }
+            if let Some(last) = data.last_activity {
+                entry.last_activity = Some(last);
+            }
+            entry.turn_count = data.turns;
+            if entry.usage != data.usage {
+                let delta = data
+                    .usage
+                    .total_tokens
+                    .saturating_sub(entry.usage.total_tokens);
+                self.totals.input_tokens = self.totals.input_tokens.saturating_add(
+                    data.usage
+                        .input_tokens
+                        .saturating_sub(entry.usage.input_tokens),
+                );
+                self.totals.output_tokens = self.totals.output_tokens.saturating_add(
+                    data.usage
+                        .output_tokens
+                        .saturating_sub(entry.usage.output_tokens),
+                );
+                self.totals.total_tokens = self.totals.total_tokens.saturating_add(delta);
+                self.totals.daily_tokens = self.totals.daily_tokens.saturating_add(delta);
+                entry.usage = data.usage;
+                self.ledger_dirty = true;
+            }
+            if let Some(update) = data.rate_limits.take()
+                && self
+                    .rate_limits
+                    .as_ref()
+                    .is_none_or(|current| update.0 >= current.0)
+            {
+                self.rate_limits = Some(update);
+            }
+            for event in data.events.drain(..) {
+                if let Some(pid) = event.codex_app_server_pid {
+                    entry.pid = Some(pid);
+                }
+                if let Some(session_id) = event.session_id {
+                    entry.session_id = Some(session_id);
+                }
+                let message = redact(event.message, &entry.original_config.tracker.api_key);
+                let event = Activity {
+                    at: event.timestamp,
+                    event: event.event.into(),
+                    message,
+                    issue_identifier: Some(entry.issue.identifier.clone()),
+                };
+                entry.last_event = Some(event.clone());
+                if matches!(
+                    event.event.as_str(),
+                    "session_started"
+                        | "turn_completed"
+                        | "turn_failed"
+                        | "turn_cancelled"
+                        | "turn_ended_with_error"
+                        | "startup_failed"
+                        | "approval_declined"
+                        | "unsupported_tool_call"
+                        | "turn_input_required"
+                ) {
+                    tracing::info!(issue_id = %entry.issue.id, issue_identifier = %entry.issue.identifier,
+                        session_id = entry.session_id.as_deref().unwrap_or(""), event = %event.event,
+                        "Codex session update");
+                    activity.push((entry.issue.clone(), Some(event), None));
+                }
+            }
+        }
+        for (issue, event, workspace) in activity {
+            if let Some(workspace) = workspace {
+                self.known(&issue).workspace = Some(workspace);
+            }
+            if let Some(event) = event {
+                self.push_event(&issue, event);
+            }
+        }
+    }
+
+    fn enforce_budgets_and_stalls(&mut self) {
+        let paused = self.budget_error().is_some();
+        let timeout = self.config.codex.stall_timeout_ms;
+        for entry in self
+            .running
+            .values_mut()
+            .filter(|entry| entry.stop.is_none())
+        {
+            if paused {
+                stop(entry, Stop::Budget);
+            } else if timeout > 0
+                && entry.last_activity.unwrap_or(entry.started).elapsed()
+                    > Duration::from_millis(timeout as u64)
+            {
+                stop(entry, Stop::Stalled);
+            }
+        }
+    }
+
+    fn roll_budget_day(&mut self) {
+        let today = Utc::now().date_naive();
+        if today > self.totals.budget_day {
+            self.totals.budget_day = today;
+            self.totals.daily_tokens = 0;
+            self.ledger_dirty = true;
+        }
+    }
+
+    fn checkpoint(&mut self) {
+        if self.ledger_dirty {
+            match self.ledger.save(self.totals) {
+                Ok(()) => {
+                    self.ledger_dirty = false;
+                    self.ledger_error = None;
+                }
+                Err(error) => {
+                    if self.ledger_error.is_none() {
+                        tracing::error!(%error, "Usage ledger could not be persisted");
+                    }
+                    self.ledger_error = Some("Usage ledger unavailable. Dispatch paused.".into());
+                }
+            }
+        }
+    }
+
+    fn budget_error(&self) -> Option<&str> {
+        if let Some(error) = &self.ledger_error {
+            return Some(error);
+        }
+        let agent = &self.config.agent;
+        if agent
+            .max_total_tokens
+            .is_some_and(|limit| self.totals.total_tokens >= limit)
+        {
+            return Some("Total token budget reached");
+        }
+        if agent
+            .max_daily_tokens
+            .is_some_and(|limit| self.totals.daily_tokens >= limit)
+        {
+            return Some("Daily token budget reached");
+        }
+        None
+    }
+
+    fn has_global_capacity(&self) -> bool {
+        self.running.len() < self.config.agent.max_concurrent_agents
+            && self.budget_error().is_none()
+            && self.reload_error.is_none()
+    }
+
+    fn has_state_capacity(&self, state: &str) -> bool {
+        self.state_slots(state) > 0
+    }
+
+    fn state_slots(&self, state: &str) -> usize {
+        let state = normalize_name(state);
+        let limit = self
+            .config
+            .agent
+            .max_concurrent_agents_by_state
+            .get(&state)
+            .copied()
+            .unwrap_or(self.config.agent.max_concurrent_agents);
+        let occupied = self
+            .running
+            .values()
+            .filter(|entry| normalize_name(&entry.issue.state) == state)
+            .count();
+        limit.saturating_sub(occupied)
+    }
+
+    fn is_claimed(&self, issue: &Issue) -> bool {
+        // The running and retry maps are the single authoritative set of reservations.
+        self.cleaning.contains(&issue.id)
+            || self.running.contains_key(&issue.id)
+            || self.retries.contains_key(&issue.id)
+            || self
+                .running
+                .values()
+                .any(|entry| entry.issue.identifier == issue.identifier)
+            || self
+                .retries
+                .values()
+                .any(|entry| entry.issue.identifier == issue.identifier)
+    }
+
+    fn finish_poll(&mut self) {
+        if self.poll_error.is_none() {
+            self.last_poll_at = Some(Utc::now());
+        }
+        self.schedule_poll();
+    }
+
+    fn schedule_poll(&mut self) {
+        self.next_poll = Instant::now() + Duration::from_millis(self.config.polling.interval_ms);
+    }
+
+    fn poll_failed(&mut self, phase: &str, error: impl std::fmt::Display) {
+        let message = self.redact(format!("{phase}: {error}"));
+        if self.poll_error.as_deref() != Some(&message) {
+            tracing::warn!(error = %message, "Tracker cycle failed");
+        }
+        self.poll_error = Some(message);
+    }
+
+    fn reload(&mut self) {
+        let source = match read_workflow(&self.workflow) {
+            Ok(source) => source,
+            Err(error) => {
+                self.source = None;
+                self.reload_failed(error);
+                return;
+            }
+        };
+        if self.source.as_ref() == Some(&source) {
+            return;
+        }
+        let next = Config::parse(&self.workflow, &source).and_then(|config| {
+            config.validate_dispatch()?;
+            Ok(config)
+        });
+        self.source = Some(source);
+        let next = match next {
+            Ok(config) => Arc::new(config),
+            Err(error) => {
+                self.reload_failed(error);
+                return;
+            }
+        };
+        if next.tracker.kind != self.config.tracker.kind
+            || next.tracker.project_slug != self.config.tracker.project_slug
+            || next.tracker.endpoint != self.config.tracker.endpoint
+        {
+            for entry in self.running.values_mut() {
+                stop(entry, Stop::Released);
+            }
+            for (_, retry) in std::mem::take(&mut self.retries) {
+                self.release(&retry.issue, "Tracker scope changed");
+            }
+        }
+        if next.server.host != self.config.server.host
+            || next.server.port != self.config.server.port
+        {
+            tracing::info!("HTTP listener settings changed. Restart to apply them.");
+        }
+        self.tracker_jobs.abort_all();
+        self.revision = self.revision.wrapping_add(1);
+        self.tracker = self.tracker.reconfigure(next.clone());
+        self.config = next;
+        self.candidates = None;
+        self.reload_error = None;
+        self.next_poll = Instant::now();
+        tracing::info!(revision = self.revision, "Workflow configuration reloaded");
+    }
+
+    fn reload_failed(&mut self, error: anyhow::Error) {
+        let message = self.redact(format!("Workflow reload: {error:#}"));
+        if self.reload_error.as_deref() != Some(&message) {
+            tracing::error!(error = %message, "Workflow reload failed. Using the last valid workflow.");
+        }
+        self.reload_error = Some(message);
+    }
+
+    fn redact(&self, message: String) -> String {
+        redact(message, &self.config.tracker.api_key)
+    }
+
+    fn known(&mut self, issue: &Issue) -> &mut KnownIssue {
+        if !self.history.contains_key(&issue.id) {
+            self.history_order.push_back(issue.id.clone());
+        }
+        let known = self
+            .history
+            .entry(issue.id.clone())
+            .or_insert_with(|| KnownIssue {
+                issue: issue.clone(),
+                workspace: None,
+                attempts: 0,
+                retry_attempt: None,
+                status: "released",
+                last_error: None,
+                events: VecDeque::new(),
+            });
+        known.issue = issue.clone();
+        known
+    }
+
+    fn record(&mut self, issue: &Issue, event: &str, message: &str) {
+        tracing::info!(issue_id = %issue.id, issue_identifier = %issue.identifier,
+            session_id = self.running.get(&issue.id).and_then(|running| running.session_id.as_deref()).unwrap_or(""),
+            event, message, "Issue state changed");
+        self.push_event(
+            issue,
+            Activity {
+                at: Utc::now(),
+                event: event.into(),
+                message: message.into(),
+                issue_identifier: Some(issue.identifier.clone()),
+            },
+        );
+    }
+
+    fn push_event(&mut self, issue: &Issue, event: Activity) {
+        let entry = self.known(issue);
+        if entry.events.len() >= 24 {
+            entry.events.pop_back();
+        }
+        entry.events.push_front(event.clone());
+        if self.events.len() == MAX_EVENTS {
+            self.events.pop_back();
+        }
+        self.events.push_front(event);
+    }
+
+    fn trim_history(&mut self) {
+        let mut next = self.history_order.len();
+        while self.history.len() > MAX_HISTORY && next > 0 {
+            next -= 1;
+            let Some(id) = self.history_order.pop_front() else {
+                break;
+            };
+            if self.running.contains_key(&id) || self.retries.contains_key(&id) {
+                self.history_order.push_back(id);
+            } else {
+                self.history.remove(&id);
+            }
+        }
+    }
+
+    fn queue_view(&self) -> Option<Value> {
+        let queue = self.candidates.as_ref()?;
+        let eligible = queue.issues.iter().filter(|issue| {
+            !self.running.contains_key(&issue.issue_id)
+                && !self.retries.contains_key(&issue.issue_id)
+                && !self.cleaning.contains(&issue.issue_id)
+        });
+        let stale_after = Duration::from_millis(self.config.polling.interval_ms)
+            .max(IDLE_QUEUE_INTERVAL)
+            .saturating_mul(2);
+        Some(json!({
+            "captured_at": queue.captured_at,
+            "stale": self.poll_error.is_some() || self.reload_error.is_some()
+                || queue.captured.elapsed() > stale_after,
+            "count": eligible.clone().count(),
+            "issues": eligible.take(QUEUE_DISPLAY_LIMIT).collect::<Vec<_>>(),
+        }))
+    }
+
+    fn publish(&self) {
+        let mut running = self.running.values().collect::<Vec<_>>();
+        running.sort_by_key(|entry| entry.started);
+        let mut retrying = self.retries.values().collect::<Vec<_>>();
+        retrying.sort_by_key(|entry| entry.due);
+        let error = self
+            .reload_error
+            .as_deref()
+            .or(self.poll_error.as_deref())
+            .or(self.budget_error());
+        let health = if error.is_some() {
+            "degraded"
+        } else if self.last_poll_at.is_some() {
+            "healthy"
+        } else {
+            "starting"
+        };
+        let seconds = self.totals.seconds_running
+            + running
+                .iter()
+                .map(|entry| entry.started.elapsed().as_secs_f64())
+                .sum::<f64>();
+        let state = json!({
+            "generated_at": Utc::now(),
+            "counts": { "running": running.len(), "retrying": retrying.len() },
+            "running": running.iter().map(|entry| entry.view()).collect::<Vec<_>>(),
+            "retrying": retrying.iter().map(|entry| entry.view()).collect::<Vec<_>>(),
+            "codex_totals": {
+                "input_tokens": self.totals.input_tokens, "output_tokens": self.totals.output_tokens,
+                "total_tokens": self.totals.total_tokens, "seconds_running": seconds,
+            },
+            "rate_limits": self.rate_limits.as_ref().map(|(_, limits)| limits),
+            "health": {
+                "status": health, "last_poll_at": self.last_poll_at, "last_error": error,
+                "tracker": self.config.tracker.kind, "poll_interval_ms": self.config.polling.interval_ms,
+            },
+            "limits": {
+                "max_concurrent_agents": self.config.agent.max_concurrent_agents,
+                "max_total_tokens": self.config.agent.max_total_tokens,
+                "max_tokens_per_run": self.config.agent.max_tokens_per_run,
+                "max_daily_tokens": self.config.agent.max_daily_tokens,
+                "daily_tokens": self.totals.daily_tokens, "budget_day": self.totals.budget_day,
+            },
+            "recent_events": self.events,
+            "dispatch_queue": self.queue_view(),
+            "run_flow": self.flow.view(),
+        });
+        let mut issues = HashMap::new();
+        for (id, record) in &self.history {
+            let active = self.running.get(id);
+            let retry = self.retries.get(id);
+            let issue = active
+                .map(|entry| &entry.issue)
+                .or_else(|| retry.map(|entry| &entry.issue))
+                .unwrap_or(&record.issue);
+            let view = json!({
+                "issue_identifier": issue.identifier, "issue_id": id, "issue_title": issue.title,
+                "issue_url": issue.url, "status": record.status,
+                "workspace": { "path": record.workspace },
+                "attempts": { "restart_count": record.attempts.saturating_sub(1),
+                    "current_retry_attempt": record.retry_attempt },
+                "running": active.map(Running::view), "retry": retry.map(Retry::view),
+                "logs": { "codex_session_logs": [] },
+                "recent_events": record.events, "last_error": record.last_error,
+                "tracked": { "state": issue.state, "labels": issue.labels, "priority": issue.priority },
+            });
+            issues.insert(issue.identifier.clone(), view);
+        }
+        self.snapshots
+            .send_replace(Arc::new(Snapshot { state, issues }));
+    }
+}
+
+impl Running {
+    fn view(&self) -> Value {
+        json!({
+            "issue_id": self.issue.id, "issue_identifier": self.issue.identifier,
+            "issue_title": self.issue.title, "issue_url": self.issue.url, "state": self.issue.state,
+            "workspace": { "path": self.workspace }, "session_id": self.session_id,
+            "codex_app_server_pid": self.pid, "turn_count": self.turn_count,
+            "last_event": self.last_event.as_ref().map(|event| &event.event),
+            "last_message": self.last_event.as_ref().map(|event| &event.message),
+            "last_event_at": self.last_event.as_ref().map(|event| event.at),
+            "started_at": self.started_at, "tokens": self.usage, "stopping": self.stop.is_some(),
+        })
+    }
+}
+
+impl Retry {
+    fn view(&self) -> Value {
+        json!({
+            "issue_id": self.issue.id, "issue_identifier": self.issue.identifier,
+            "issue_title": self.issue.title, "issue_url": self.issue.url, "state": self.issue.state,
+            "attempt": self.attempt, "due_at": self.due_at, "error": self.error,
+        })
+    }
+}
+
+fn stop(entry: &mut Running, reason: Stop) {
+    if entry.stop.is_none() || matches!(reason, Stop::Terminal | Stop::Released) {
+        entry.stop = Some(reason);
+    }
+    entry.cancel.cancel();
+}
+
+fn dispatch_order(left: &Issue, right: &Issue) -> Ordering {
+    let priority = |issue: &Issue| {
+        issue
+            .priority
+            .filter(|value| (1..=4).contains(value))
+            .unwrap_or(5)
+    };
+    priority(left)
+        .cmp(&priority(right))
+        .then_with(|| match (left.created_at, right.created_at) {
+            (Some(left), Some(right)) => left.cmp(&right),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        })
+        .then_with(|| left.identifier.cmp(&right.identifier))
+}
+
+pub fn is_runnable(config: &Config, issue: &Issue) -> bool {
+    issue.dispatchable
+        && contains_state(&config.tracker.active_states, &issue.state)
+        && !contains_state(&config.tracker.terminal_states, &issue.state)
+        && config.tracker.required_labels.iter().all(|label| {
+            let label = normalize_name(label);
+            !label.is_empty() && issue.labels.contains(&label)
+        })
+}
+
+pub fn read_workflow(path: &Path) -> Result<String> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    const MAX_SIZE: u64 = 1024 * 1024;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("missing_workflow_file: could not open {}", path.display()))?;
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "workflow must be a regular file"
+    );
+    let mut source = String::new();
+    file.take(MAX_SIZE + 1).read_to_string(&mut source)?;
+    anyhow::ensure!(source.len() as u64 <= MAX_SIZE, "workflow exceeds 1 MiB");
+    Ok(source)
+}
+
+fn redact(message: String, secret: &str) -> String {
+    let message = if secret.is_empty() {
+        message
+    } else {
+        message.replace(secret, "[redacted]")
+    };
+    message
+        .chars()
+        .take(400)
+        .filter(|ch| !ch.is_control())
+        .collect()
+}

@@ -1,0 +1,12 @@
+**
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
+!dashboard/
+!dashboard/**
+dashboard/dist/
+dashboard/node_modules/
+dashboard/.env*
+!deploy/
+!deploy/WORKFLOW.md

@@ -1,0 +1,46 @@
+services:
+  symphony:
+    build:
+      context: .
+    restart: unless-stopped
+    stop_grace_period: 30s
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp:./deploy/seccomp.json
+      - apparmor:${SYMPHONY_APPARMOR_PROFILE:-unconfined}
+    pids_limit: ${SYMPHONY_PIDS_LIMIT:-1024}
+    ports:
+      - "127.0.0.1:${SYMPHONY_PORT:-8080}:8080"
+    environment:
+      LINEAR_API_KEY: ${LINEAR_API_KEY:?Set LINEAR_API_KEY}
+      LINEAR_PROJECT_SLUG: ${LINEAR_PROJECT_SLUG:?Set LINEAR_PROJECT_SLUG}
+      SYMPHONY_DASHBOARD_TOKEN: ${SYMPHONY_DASHBOARD_TOKEN:?Set SYMPHONY_DASHBOARD_TOKEN}
+      SYMPHONY_MAX_CONCURRENT_AGENTS: ${SYMPHONY_MAX_CONCURRENT_AGENTS:-16}
+      SYMPHONY_REPOSITORY: ${SYMPHONY_REPOSITORY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      CODEX_API_KEY: ${CODEX_API_KEY:-${OPENAI_API_KEY:-}}
+    volumes:
+      - type: bind
+        source: ${SYMPHONY_CONFIG_DIR:-./deploy}
+        target: /etc/symphony
+        read_only: true
+        bind:
+          create_host_path: false
+      - workspaces:/var/lib/symphony/workspaces
+      - state:/var/lib/symphony/state
+      - codex:/var/lib/symphony/codex
+    tmpfs:
+      - /tmp:mode=1777,size=1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+volumes:
+  workspaces:
+  state:
+  codex:

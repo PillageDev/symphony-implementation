@@ -1,0 +1,425 @@
+use std::{
+    collections::HashMap,
+    env,
+    fs::File,
+    io::Read,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{DefaultBodyLimit, Path, Request, State, rejection::JsonRejection},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use chrono::Utc;
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::{net::TcpListener, sync::watch};
+
+use crate::orchestrator::{Refresh, Snapshot};
+
+const COOKIE: &str = "symphony_session";
+const SESSION_AGE: Duration = Duration::from_secs(8 * 60 * 60);
+const MAX_SESSIONS: usize = 128;
+
+#[derive(Clone)]
+struct AppState {
+    snapshots: watch::Receiver<Arc<Snapshot>>,
+    refresh: Arc<Refresh>,
+    assets: PathBuf,
+    auth: Arc<Auth>,
+}
+
+struct Auth {
+    expected: Option<[u8; 32]>,
+    sessions: Mutex<HashMap<[u8; 32], Instant>>,
+}
+
+pub async fn bind(
+    host: IpAddr,
+    port: u16,
+    snapshots: watch::Receiver<Arc<Snapshot>>,
+    refresh: Arc<Refresh>,
+) -> Result<(TcpListener, Router)> {
+    let token = env::var("SYMPHONY_DASHBOARD_TOKEN").unwrap_or_default();
+    let token = token.trim();
+    ensure!(
+        token.is_empty() || (24..=1024).contains(&token.len()),
+        "SYMPHONY_DASHBOARD_TOKEN must contain 24–1024 bytes"
+    );
+    ensure!(
+        host.is_loopback() || !token.is_empty(),
+        "a non-loopback HTTP listener requires SYMPHONY_DASHBOARD_TOKEN"
+    );
+    let state = AppState {
+        snapshots,
+        refresh,
+        assets: env::var_os("SYMPHONY_DASHBOARD_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("dashboard/dist")),
+        auth: Arc::new(Auth {
+            expected: (!token.is_empty()).then(|| digest(token)),
+            sessions: Mutex::default(),
+        }),
+    };
+    let api = Router::new()
+        .route("/state", get(state_view))
+        .route("/{identifier}", get(issue_view))
+        .route("/refresh", post(refresh_now))
+        .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
+        .route("/auth", post(sign_in).delete(sign_out))
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed);
+    let router = Router::new()
+        .route("/", get(index))
+        .route("/assets/{file}", get(asset))
+        .route("/healthz", get(health))
+        .nest("/api/v1", api)
+        .fallback(not_found)
+        .layer(DefaultBodyLimit::max(4096))
+        .layer(middleware::from_fn_with_state(state.clone(), protect))
+        .with_state(state);
+    let listener = TcpListener::bind(SocketAddr::new(host, port))
+        .await
+        .context("could not bind Symphony's HTTP listener")?;
+    Ok((listener, router))
+}
+
+async fn state_view(State(app): State<AppState>) -> Response {
+    let mut view = app.snapshots.borrow().state.clone();
+    if view.is_null() {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "starting",
+            "Symphony is starting",
+        );
+    }
+    view["auth_required"] = json!(app.auth.expected.is_some());
+    Json(view).into_response()
+}
+
+async fn issue_view(State(app): State<AppState>, Path(identifier): Path<String>) -> Response {
+    let snapshot = app.snapshots.borrow();
+    if let Some(issue) = snapshot.issues.get(&identifier) {
+        Json(issue.clone()).into_response()
+    } else {
+        api_error(
+            StatusCode::NOT_FOUND,
+            "issue_not_found",
+            "Issue is unknown to Symphony",
+        )
+    }
+}
+
+async fn refresh_now(State(app): State<AppState>) -> Response {
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "queued": true, "coalesced": app.refresh.queue(), "requested_at": Utc::now(),
+            "operations": ["poll", "reconcile"],
+        })),
+    )
+        .into_response()
+}
+
+async fn health(State(app): State<AppState>) -> Response {
+    let snapshot = app.snapshots.borrow();
+    let fresh = snapshot.state["generated_at"]
+        .as_str()
+        .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
+        .is_some_and(|timestamp| (Utc::now() - timestamp.with_timezone(&Utc)).num_seconds() < 30);
+    if fresh {
+        (StatusCode::OK, "ok\n").into_response()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "starting\n").into_response()
+    }
+}
+
+#[derive(Deserialize)]
+struct SignIn {
+    token: String,
+}
+
+async fn sign_in(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    credentials: Result<Json<SignIn>, JsonRejection>,
+) -> Response {
+    if app.auth.expected.is_none() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let Ok(Json(credentials)) = credentials else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Send a JSON dashboard token",
+        );
+    };
+    if !app.auth.token_valid(credentials.token.trim()) {
+        return unauthorized();
+    }
+    let mut random = [0u8; 32];
+    if File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut random))
+        .is_err()
+    {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "session_unavailable",
+            "Could not create a session",
+        );
+    }
+    let key: String = random
+        .into_iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let now = Instant::now();
+    let mut sessions = app
+        .auth
+        .sessions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    sessions.retain(|_, expires| *expires > now);
+    if sessions.len() >= MAX_SESSIONS
+        && let Some(oldest) = sessions
+            .iter()
+            .min_by_key(|(_, expires)| **expires)
+            .map(|(key, _)| *key)
+    {
+        sessions.remove(&oldest);
+    }
+    sessions.insert(digest(&key), now + SESSION_AGE);
+    cookie_response(&headers, &key, SESSION_AGE.as_secs())
+}
+
+async fn sign_out(State(app): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(session) = session_cookie(&headers) {
+        app.auth
+            .sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&digest(session));
+    }
+    cookie_response(&headers, "", 0)
+}
+
+fn cookie_response(headers: &HeaderMap, key: &str, max_age: u64) -> Response {
+    let secure = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|origin| origin.starts_with("https://"));
+    let secure_flag = if secure { "; Secure" } else { "" };
+    let cookie = format!(
+        "{COOKIE}={key}; Max-Age={max_age}; Path=/api/v1; HttpOnly; SameSite=Strict{secure_flag}"
+    );
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    response
+}
+
+async fn authorize(State(app): State<AppState>, request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    if app.auth.expected.is_none()
+        || headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .is_some_and(|token| app.auth.token_valid(token))
+        || session_cookie(headers).is_some_and(|key| app.auth.session_valid(key))
+    {
+        return next.run(request).await;
+    }
+    unauthorized()
+}
+
+impl Auth {
+    fn token_valid(&self, supplied: &str) -> bool {
+        self.expected
+            .is_some_and(|key| bool::from(key.ct_eq(&digest(supplied))))
+    }
+
+    fn session_valid(&self, key: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&digest(key))
+            .is_some_and(|expiry| *expiry > Instant::now())
+    }
+}
+
+fn digest(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|header| header.to_str().ok())
+        .flat_map(|line| line.split(';'))
+        .find_map(|entry| {
+            let (name, value) = entry.trim().split_once('=')?;
+            (name == COOKIE && value.len() == 64).then_some(value)
+        })
+}
+
+async fn protect(State(app): State<AppState>, request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<axum::http::uri::Authority>().ok());
+    let loopback_origin = host.as_ref().is_some_and(|authority| {
+        let name = authority.host().trim_matches(['[', ']']);
+        name.eq_ignore_ascii_case("localhost")
+            || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    });
+    let api = request.uri().path().starts_with("/api/");
+    let same_origin = headers.get(header::ORIGIN).is_none_or(|value| {
+        value
+            .to_str()
+            .ok()
+            .and_then(|origin| origin.parse::<axum::http::Uri>().ok())
+            .is_some_and(|origin| {
+                matches!(origin.scheme_str(), Some("http" | "https"))
+                    && origin
+                        .authority()
+                        .zip(host.as_ref())
+                        .is_some_and(|(origin, host)| {
+                            origin.as_str().eq_ignore_ascii_case(host.as_str())
+                        })
+            })
+    });
+    let browser_same_origin = headers
+        .get("sec-fetch-site")
+        .is_none_or(|site| site == "same-origin" || site == "none");
+    let mut result = if api
+        && ((!loopback_origin && app.auth.expected.is_none())
+            || !same_origin
+            || !browser_same_origin)
+    {
+        api_error(
+            StatusCode::FORBIDDEN,
+            "invalid_origin",
+            "Use the dashboard's own origin",
+        )
+    } else {
+        next.run(request).await
+    };
+    let headers = result.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+    ));
+    if api {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    result
+}
+
+async fn index(State(app): State<AppState>) -> Response {
+    static_file(
+        app.assets.join("index.html"),
+        "text/html; charset=utf-8",
+        false,
+    )
+    .await
+}
+
+async fn asset(State(app): State<AppState>, Path(file): Path<String>) -> Response {
+    if file.starts_with('.')
+        || file.len() > 256
+        || !file
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    {
+        return not_found().await;
+    }
+    let mime = match file.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("js") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        _ => return not_found().await,
+    };
+    static_file(app.assets.join("assets").join(file), mime, true).await
+}
+
+async fn static_file(path: PathBuf, mime: &'static str, immutable: bool) -> Response {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime)
+            .header(
+                header::CACHE_CONTROL,
+                if immutable {
+                    "public, max-age=31536000, immutable"
+                } else {
+                    "no-cache"
+                },
+            )
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Err(_) if immutable => not_found().await,
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Dashboard assets are unavailable",
+        )
+            .into_response(),
+    }
+}
+
+fn unauthorized() -> Response {
+    let mut response = api_error(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "Enter the dashboard access token",
+    );
+    response.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Bearer realm=\"Symphony\""),
+    );
+    response
+}
+
+async fn method_not_allowed() -> Response {
+    api_error(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        "HTTP method is not supported",
+    )
+}
+
+async fn not_found() -> Response {
+    api_error(StatusCode::NOT_FOUND, "not_found", "Endpoint not found")
+}
+
+fn api_error(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        Json(json!({"error": {"code": code, "message": message}})),
+    )
+        .into_response()
+}

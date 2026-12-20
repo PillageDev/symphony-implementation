@@ -1,0 +1,111 @@
+use std::{
+    env,
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+use chrono::{NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct UsageTotals {
+    pub budget_day: NaiveDate,
+    pub daily_tokens: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub seconds_running: f64,
+}
+
+impl Default for UsageTotals {
+    fn default() -> Self {
+        Self {
+            budget_day: Utc::now().date_naive(),
+            daily_tokens: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
+            seconds_running: 0.0,
+        }
+    }
+}
+
+pub struct Ledger {
+    root: PathBuf,
+    _lock: File,
+}
+
+impl Ledger {
+    pub fn open(workspace_root: &Path) -> Result<(Self, UsageTotals)> {
+        let root = env::var_os("SYMPHONY_STATE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| workspace_root.join(".symphony-state"));
+        ensure!(root.is_absolute(), "SYMPHONY_STATE_DIR must be absolute");
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&root)
+            .context("could not create the Symphony state directory")?;
+        let metadata = fs::symlink_metadata(&root)?;
+        ensure!(
+            metadata.is_dir()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o022 == 0,
+            "state directory must be owned by the service user and protected from other writers"
+        );
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(root.join("daemon.lock"))?;
+        lock.try_lock()
+            .context("the Symphony state directory is locked by another process")?;
+        let ledger = Self { root, _lock: lock };
+        let totals = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(ledger.root.join("usage.json"))
+        {
+            Ok(file) => {
+                ensure!(
+                    file.metadata()?.is_file(),
+                    "usage ledger must be a regular file"
+                );
+                let totals: UsageTotals = serde_json::from_reader(file.take(16 * 1024))
+                    .context("could not read the persisted usage ledger")?;
+                ensure!(
+                    totals.seconds_running.is_finite() && totals.seconds_running >= 0.0,
+                    "persisted runtime is invalid"
+                );
+                totals
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => UsageTotals::default(),
+            Err(error) => return Err(error).context("could not open the usage ledger"),
+        };
+        ledger.save(totals)?;
+        Ok((ledger, totals))
+    }
+
+    pub fn save(&self, totals: UsageTotals) -> Result<()> {
+        let pending = self.root.join("usage.pending");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&pending)?;
+        serde_json::to_writer(&mut file, &totals)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        fs::rename(pending, self.root.join("usage.json"))?;
+        crate::process::sync_directory(&self.root)?;
+        Ok(())
+    }
+}
