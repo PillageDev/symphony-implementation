@@ -30,7 +30,14 @@ Symphony is a self-hosted orchestration service. A repository-owned workflow con
 - Current visibility includes running and retrying issues, retry timing and reasons, agent capacity, token usage, and rate limits when Codex supplies them.
 - Queue throughput and next-up visibility are product priorities. The current dashboard shows running work and scheduled retries. A ranked view of fresh Linear candidates and historical throughput reporting are open product decisions.
 - Issue detail can show the workspace, session metadata, recent activity, and errors. Linear remains the source of truth for issue status.
+- Operator chat answers questions using current dispatch data and live Linear projects, issues, and labels. It can propose creating or editing an issue or posting a comment. Each proposal shows the target and changes and requires dashboard approval.
 - Prefer evidence from the scheduler and tracker when describing state, ordering, or usage. Display missing usage or provider data explicitly.
+
+## Configure operator chat
+
+Chat uses the service's `CODEX_API_KEY` or `OPENAI_API_KEY` and optional `OPENAI_BASE_URL`. The endpoint must support the Responses API with function calling. Set `SYMPHONY_CHAT_MODEL` to a model available at that endpoint. The default is `gpt-5.4-mini`.
+
+Live Linear reads use `LINEAR_API_KEY` and respect `LINEAR_PROJECT_SLUG` for issue and project access. Give the key issue write or comment permissions for the actions operators should be able to approve. Chat sends the question and relevant Symphony and Linear data to the configured model. Conversation history stays in the current dashboard tab.
 
 ## Brand Commitments
 

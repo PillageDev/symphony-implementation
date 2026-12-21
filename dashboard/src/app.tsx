@@ -9,6 +9,7 @@ import { DispatchQueue, QueueSummary } from "./components/dispatch-queue"
 import { IssuePanel } from "./components/issue-panel"
 import type { IssueSelection } from "./components/issue-panel"
 import { RepositorySettingsPanel } from "./components/repository-settings"
+import { OperatorChat } from "./components/operator-chat"
 import { Alert, AlertDescription, AlertTitle } from "./components/ui/alert"
 import { Button } from "./components/ui/button"
 import { Card } from "./components/ui/card"
@@ -85,6 +86,8 @@ export function App() {
   const snapshot = resource.data
   const needsAuth = locked || resource.status === "unauthorized"
   const showRepositories = hash === "#repositories"
+  const showChat = hash === "#chat"
+  const showDispatch = !showRepositories && !showChat
 
   useEffect(() => {
     const interval = setInterval(() => {
@@ -99,7 +102,7 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    if (hash === "#repositories") {
+    if (hash === "#repositories" || hash === "#chat") {
       main.current?.scrollIntoView({ block: "start" })
     } else if (hash === "#sessions" || hash === "#usage") {
       document.getElementById(hash.slice(1))?.scrollIntoView({ block: "start" })
@@ -175,7 +178,7 @@ export function App() {
 
   return (
     <SidebarProvider className="workspace-shell" style={{ "--sidebar-width": "12.25rem", "--sidebar-width-icon": "3.5rem" } as CSSProperties}>
-      <a href={showRepositories ? "#repositories" : "#overview"} className="skip-link">Skip to content</a>
+      <a href={showChat ? "#chat" : showRepositories ? "#repositories" : "#overview"} className="skip-link">Skip to content</a>
       <WorkspaceSidebar
         hash={hash}
         connectionLabel={connectionLabel}
@@ -190,14 +193,14 @@ export function App() {
             <div className="page-title-line">
               <SidebarTrigger className="workspace-trigger" aria-label="Toggle navigation" />
               <Separator orientation="vertical" className="heading-separator" />
-              <h1>{showRepositories ? "Repositories" : "Dispatch"}</h1>
+              <h1>{showChat ? "Operator chat" : showRepositories ? "Repositories" : "Dispatch"}</h1>
               <div className="mobile-connection"><StatusBadge tone={connectionTone}>{connectionLabel}</StatusBadge></div>
             </div>
-            <p>{showRepositories
+            <p>{showChat ? "Ask about project progress, agent activity, or Linear issues." : showRepositories
               ? snapshot?.health?.tracker_scope === "workspace" ? "Entire Linear workspace" : "Configure the repositories Symphony works in."
               : snapshot ? <>Snapshot at <time dateTime={snapshot.generated_at}>{time(snapshot.generated_at)}</time></> : "Waiting for the first service snapshot"}</p>
           </div>
-          {!showRepositories && <div className="refresh-controls">
+          {showDispatch && <div className="refresh-controls">
             <Button type="button" className="refresh-button" disabled={pending} onClick={refreshTracker}>
               {pending ? <Spinner aria-hidden="true" /> : <RefreshCw size={16} aria-hidden="true" />}
               {pending ? "Queuing…" : "Refresh tracker"}
@@ -211,7 +214,11 @@ export function App() {
             onReload={() => setRevision((value) => value + 1)}
             onUnauthorized={() => { setLocked(true); setSelection(null) }} />
         </section>
-        <div className={showRepositories ? "hidden" : "contents"}>
+        <section id="chat" tabIndex={-1} hidden={!showChat} aria-label="Operator chat">
+          <OperatorChat available={snapshot?.chat_available === true} connected={connected}
+            onUnauthorized={() => { setLocked(true); setSelection(null) }} />
+        </section>
+        <div className={showDispatch ? "contents" : "hidden"}>
           {actionError && <Notice>{actionError}</Notice>}
           {snapshot?.repository_settings?.awaiting_routes && <Alert className="mb-4">
             <GitBranch aria-hidden="true" />

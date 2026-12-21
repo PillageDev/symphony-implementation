@@ -1,4 +1,4 @@
-use std::{env, path::Path, process::Stdio, time::Duration};
+use std::{path::Path, process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -97,26 +97,9 @@ impl Session {
         cancel: &CancellationToken,
         events: EventSink,
     ) -> Result<Self> {
-        let api_key = if config.codex.command.trim() == "codex app-server" {
-            ["CODEX_API_KEY", "OPENAI_API_KEY"]
-                .into_iter()
-                .find_map(|name| {
-                    if config
-                        .tracker
-                        .secret_env
-                        .iter()
-                        .any(|secret| secret == name)
-                    {
-                        return None;
-                    }
-                    env::var(name)
-                        .ok()
-                        .map(|key| key.trim().to_owned())
-                        .filter(|key| !key.is_empty())
-                })
-        } else {
-            None
-        };
+        let api_key = (config.codex.command.trim() == "codex app-server")
+            .then(|| config.codex_api_key())
+            .flatten();
         let launch = Self::launch(config, workspace, temp_directory, api_key.is_some(), cancel);
         let Transport {
             child,

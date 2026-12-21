@@ -1,4 +1,5 @@
 mod agent;
+mod chat;
 mod config;
 mod http;
 mod ledger;
@@ -80,6 +81,7 @@ async fn run() -> Result<()> {
             subscriber,
             refresh,
             repository_updates,
+            Arc::new(chat::Chat::new(&config)?),
         )
         .await?;
         tracing::info!(address = %listener.local_addr()?, "HTTP dashboard listening");
