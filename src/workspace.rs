@@ -32,8 +32,10 @@ printf '%s\n' '/.symphony-tmp/' >> .git/info/exclude
 "#;
 const CREATE_WORKTREE: &str = r#"
 set -eu
+umask 077
 git -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false \
-  clone --bare -- "$SYMPHONY_REPOSITORY" "$SYMPHONY_WORKTREE_GIT_DIR"
+  -c core.sharedRepository=false clone --bare --config core.sharedRepository=false \
+  -- "$SYMPHONY_REPOSITORY" "$SYMPHONY_WORKTREE_GIT_DIR"
 git -C "$SYMPHONY_WORKTREE_GIT_DIR" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
 mkdir -p "$SYMPHONY_WORKTREE_GIT_DIR/info"
 printf '\n%s\n' '/.symphony-tmp/' >> "$SYMPHONY_WORKTREE_GIT_DIR/info/exclude"
