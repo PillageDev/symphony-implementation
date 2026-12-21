@@ -1,4 +1,4 @@
-import { AlertTriangle, ChevronDown, CircleDot, ExternalLink } from "lucide-react"
+import { AlertTriangle, ChevronRight, CircleDot, ExternalLink } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
 import type { ReactNode } from "react"
 import type { ActivityEvent } from "@/api"
@@ -6,7 +6,7 @@ import { duration, eventLabel, number, time } from "@/format"
 import { Alert, AlertDescription } from "./ui/alert"
 import { Badge } from "./ui/badge"
 import { Button } from "./ui/button"
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui/collapsible"
+import { Disclosure } from "./ui/collapsible"
 import { Empty as EmptyRoot, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "./ui/empty"
 import { Item, ItemContent, ItemDescription, ItemMedia, ItemTitle } from "./ui/item"
 import { Progress } from "./ui/progress"
@@ -136,14 +136,13 @@ export function RateLimits({ payload }: { payload: unknown }) {
           </div>
         ))}
       </dl>
-      <Collapsible className="provider-payload">
-        <CollapsibleTrigger asChild>
-          <Button type="button" variant="ghost" size="sm">
-            Provider response <ChevronDown aria-hidden="true" />
-          </Button>
-        </CollapsibleTrigger>
-        <CollapsibleContent><pre>{raw}</pre></CollapsibleContent>
-      </Collapsible>
+      <Disclosure className="provider-payload" trigger={
+        <Button type="button" variant="ghost" size="sm">
+          Provider response <ChevronRight className="disclosure-caret" aria-hidden="true" />
+        </Button>
+      }>
+        <pre>{raw}</pre>
+      </Disclosure>
     </>
   )
 }

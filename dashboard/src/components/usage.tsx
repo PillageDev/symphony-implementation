@@ -90,7 +90,7 @@ export function Usage({ snapshot, onSelect, heading }: {
           <div className="chart-legend"><span className="tone-mint">Input</span><span className="tone-blue">Output</span></div>
         </header>
         {snapshot?.usage_history ? <>
-          <TokenChart history={snapshot.usage_history} generatedAt={snapshot.generated_at} hours={hours} />
+          <TokenChart key={hours} history={snapshot.usage_history} generatedAt={snapshot.generated_at} hours={hours} />
           <p className="chart-caption">Collected since service startup · {snapshot.usage_history.bucket_seconds / 60}-minute buckets</p>
         </> : <Empty icon={ChartNoAxesCombined} title="Token history unavailable" detail="Token activity appears here when the service provides history." />}
       </section>

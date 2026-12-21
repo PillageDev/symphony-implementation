@@ -1,5 +1,6 @@
 "use client"
 
+import { useState, type ReactElement, type ReactNode } from "react"
 import { Collapsible as CollapsiblePrimitive } from "radix-ui"
 
 function Collapsible({
@@ -30,4 +31,18 @@ function CollapsibleContent({
   )
 }
 
-export { Collapsible, CollapsibleTrigger, CollapsibleContent }
+export function Disclosure({ className, trigger, children }: {
+  className?: string
+  trigger: ReactElement
+  children: ReactNode
+}) {
+  const [open, setOpen] = useState(false)
+  return (
+    <Collapsible className={className} open={open} onOpenChange={setOpen}>
+      <CollapsibleTrigger asChild>{trigger}</CollapsibleTrigger>
+      <CollapsibleContent forceMount inert={!open}>
+        <div className="disclosure-track"><div className="disclosure-clip">{children}</div></div>
+      </CollapsibleContent>
+    </Collapsible>
+  )
+}
