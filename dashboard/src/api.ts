@@ -17,6 +17,7 @@ export interface IssueSummary {
 export interface RunningIssue extends IssueSummary {
   state: string
   session_id?: string | null
+  output_id?: string
   model?: string | null
   stopping?: boolean
   turn_count: number
@@ -29,6 +30,7 @@ export interface RunningIssue extends IssueSummary {
 
 export interface CompletedSession extends IssueSummary {
   session_id: string
+  output_id?: string
   model?: string | null
   ended_at: string
   seconds_running: number
@@ -38,6 +40,7 @@ export interface CompletedSession extends IssueSummary {
 
 export interface SessionFailureSummary {
   id: string
+  output_id?: string
   issue_identifier: string
   session_id?: string | null
   attempt: number
@@ -49,6 +52,23 @@ export interface SessionFailureSummary {
 
 export interface SessionFailure extends SessionFailureSummary {
   entries: { at: string; message: string }[]
+}
+
+export interface OutputEntry {
+  sequence: number
+  at: string
+  kind: "message" | "command" | "change" | "tool"
+  label: string | null
+  text: string
+  exit_code: number | null
+  complete: boolean
+  truncated: boolean
+}
+
+export interface SessionTranscript {
+  entries: OutputEntry[]
+  revision: number
+  truncated: boolean
 }
 
 export interface UsageHistory {
@@ -141,6 +161,7 @@ export interface Snapshot {
   codex_totals: Tokens & { seconds_running: number }
   completed_sessions?: CompletedSession[]
   failed_sessions?: SessionFailureSummary[]
+  output_ids?: string[]
   failure_log_storage_error?: string | null
   usage_history?: UsageHistory
   rate_limits?: unknown
@@ -216,7 +237,7 @@ export interface Resource<T> {
   status: "loading" | "ready" | "error" | "unauthorized"
 }
 
-export function useResource<T>(path: string | null, revision = 0): Resource<T> {
+export function useResource<T>(path: string | null, revision = 0, pollMs: number | null = 4_000): Resource<T> {
   const [resource, setResource] = useState<Resource<T>>({ path, data: null, error: null, status: "loading" })
   useEffect(() => {
     if (!path) {
@@ -227,7 +248,7 @@ export function useResource<T>(path: string | null, revision = 0): Resource<T> {
     let timer: ReturnType<typeof setTimeout> | undefined
     let pending = false
     let unauthorized = false
-    let delay = 4_000
+    let delay = pollMs ?? 4_000
 
     async function load() {
       if (!path || pending || unauthorized || document.hidden || controller.signal.aborted) return
@@ -236,7 +257,7 @@ export function useResource<T>(path: string | null, revision = 0): Resource<T> {
       try {
         const data = await request<T>(path, { signal: controller.signal })
         if (controller.signal.aborted) return
-        delay = 4_000
+        delay = pollMs ?? 4_000
         setResource({ path, data, error: null, status: "ready" })
       } catch (cause) {
         if (controller.signal.aborted) return
@@ -251,7 +272,7 @@ export function useResource<T>(path: string | null, revision = 0): Resource<T> {
         }))
       } finally {
         pending = false
-        if (!unauthorized && !document.hidden && !controller.signal.aborted) {
+        if (pollMs !== null && !unauthorized && !document.hidden && !controller.signal.aborted) {
           timer = setTimeout(load, delay)
         }
       }
@@ -266,7 +287,7 @@ export function useResource<T>(path: string | null, revision = 0): Resource<T> {
       document.removeEventListener("visibilitychange", load)
       window.removeEventListener("online", load)
     }
-  }, [path, revision])
+  }, [path, revision, pollMs])
 
   return path === resource.path ? resource : { path, data: null, error: null, status: "loading" }
 }

@@ -426,6 +426,8 @@ pub struct Entry {
 #[derive(Clone, Deserialize, Serialize)]
 pub struct FailureSummary {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_id: Option<String>,
     pub issue_identifier: String,
     pub session_id: Option<String>,
     pub attempt: u32,

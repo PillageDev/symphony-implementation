@@ -97,6 +97,7 @@ pub async fn bind(
     let api = Router::new()
         .route("/state", get(state_view))
         .route("/session-failures/{id}", get(session_failure))
+        .route("/session-output/{id}", get(session_output))
         .route("/{identifier}", get(issue_view))
         .route("/refresh", post(refresh_now))
         .route("/retries/now", post(retry_now))
@@ -291,6 +292,25 @@ async fn session_failure(State(app): State<AppState>, Path(id): Path<String>) ->
         "failure_log_not_found",
         "This session failure log is no longer available.",
     )
+}
+
+async fn session_output(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    let output = app.snapshots.borrow().outputs.get(&id).cloned();
+    let Some(output) = output else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "session_output_unavailable",
+            "Output is no longer available for this run.",
+        );
+    };
+    match tokio::task::spawn_blocking(move || output.view()).await {
+        Ok(transcript) => Json(transcript).into_response(),
+        Err(_) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "session_output_error",
+            "Could not load the Codex output.",
+        ),
+    }
 }
 
 async fn issue_view(State(app): State<AppState>, Path(identifier): Path<String>) -> Response {

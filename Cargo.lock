@@ -1339,6 +1339,7 @@ dependencies = [
  "liquid",
  "liquid-core",
  "liquid-lib",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

@@ -25,6 +25,7 @@ use crate::{
     config::{Config, GitHubRepository, RepositoryRoutes},
     delivery::{self, Delivery},
     ledger::{Ledger, UsageTotals},
+    output::Transcript,
     remote::RemoteWorker,
     session_log::{FailureLog, FailureSummary, MAX_FAILURES},
     settings::{RunOverrides, RunSettings},
@@ -37,6 +38,7 @@ const CONTINUE_DELAY: Duration = Duration::from_secs(1);
 const RUN_LIMIT_REACHED: &str = "Issue run limit reached";
 const MAX_HISTORY: usize = 128;
 const MAX_EVENTS: usize = 80;
+const MAX_ARCHIVED_OUTPUTS: usize = 24;
 const QUEUE_DISPLAY_LIMIT: usize = 40;
 const USAGE_BUCKET_SECONDS: i64 = 300;
 const USAGE_BUCKETS: i64 = 288;
@@ -48,6 +50,7 @@ pub struct Snapshot {
     pub issues: HashMap<String, Value>,
     pub tracker: Option<Tracker>,
     pub failure_logs: Arc<VecDeque<FailureLog>>,
+    pub outputs: HashMap<String, Arc<Transcript>>,
 }
 
 pub struct RepositoryUpdate {
@@ -282,6 +285,7 @@ struct FinishedSession {
     #[serde(flatten)]
     issue: QueueIssue,
     session_id: String,
+    output_id: String,
     model: Option<String>,
     ended_at: DateTime<Utc>,
     seconds_running: u64,
@@ -333,6 +337,7 @@ impl DashboardHistory {
         self.sessions.push_front(FinishedSession {
             issue: QueueIssue::from(&entry.issue),
             session_id,
+            output_id: entry.monitor.output.id.clone(),
             model: entry.original_config.codex.model.clone(),
             ended_at: Utc::now(),
             seconds_running: entry.started.elapsed().as_secs(),
@@ -391,6 +396,8 @@ pub struct Orchestrator {
     candidates: Option<CandidateSnapshot>,
     flow: RunFlow,
     dashboard_history: DashboardHistory,
+    archived_outputs: VecDeque<Arc<Transcript>>,
+    output_sequence: u64,
     failure_logs: Arc<VecDeque<FailureLog>>,
     failure_sequence: u64,
     failure_dirty: bool,
@@ -481,6 +488,8 @@ impl Orchestrator {
             candidates: None,
             flow: RunFlow::new(),
             dashboard_history: DashboardHistory::new(),
+            archived_outputs: VecDeque::new(),
+            output_sequence: 0,
             failure_logs: Arc::new(failure_logs),
             failure_sequence: 0,
             failure_dirty: false,
@@ -1371,7 +1380,16 @@ impl Orchestrator {
                 .unwrap_or(0)
                 .saturating_add(1),
         )?;
-        let monitor = Monitor::new(self.monitor_signal.clone());
+        self.output_sequence += 1;
+        let output = Arc::new(Transcript::new(
+            format!(
+                "{:x}-{:x}",
+                self.dashboard_history.started_at.timestamp_micros(),
+                self.output_sequence
+            ),
+            &self.config,
+        ));
+        let monitor = Monitor::new(self.monitor_signal.clone(), output);
         let cancel = CancellationToken::new();
         let worker = Worker {
             issue: issue.clone(),
@@ -1443,6 +1461,9 @@ impl Orchestrator {
         let Some(entry) = self.running.remove(&id) else {
             return;
         };
+        self.archived_outputs
+            .push_front(entry.monitor.output.clone());
+        self.archived_outputs.truncate(MAX_ARCHIVED_OUTPUTS);
         self.totals.seconds_running += entry.started.elapsed().as_secs_f64();
         self.ledger_dirty = true;
         if self.shutting_down {
@@ -1544,6 +1565,7 @@ impl Orchestrator {
         });
         let summary = FailureSummary {
             id,
+            output_id: Some(entry.monitor.output.id.clone()),
             issue_identifier: entry.issue.identifier.clone(),
             session_id: entry.session_id.clone(),
             attempt: self
@@ -2339,6 +2361,12 @@ impl Orchestrator {
                 .sum::<f64>();
         let now = Utc::now();
         let queue = self.queue_view();
+        let outputs: HashMap<_, _> = self
+            .archived_outputs
+            .iter()
+            .chain(running.iter().map(|entry| &entry.monitor.output))
+            .map(|output| (output.id.clone(), output.clone()))
+            .collect();
         let state = json!({
             "generated_at": now,
             "counts": { "running": running.len(), "retrying": retrying.len() },
@@ -2372,6 +2400,7 @@ impl Orchestrator {
             "usage_history": self.dashboard_history.usage_view(now),
             "completed_sessions": self.dashboard_history.sessions,
             "failed_sessions": self.failure_logs.iter().map(|log| &log.summary).collect::<Vec<_>>(),
+            "output_ids": outputs.keys().collect::<Vec<_>>(),
             "failure_log_storage_error": self.failure_storage_error,
         });
         let mut latest_failures = HashMap::new();
@@ -2421,6 +2450,7 @@ impl Orchestrator {
             issues,
             tracker: Some(self.tracker.clone()),
             failure_logs: self.failure_logs.clone(),
+            outputs,
         }));
     }
 }
@@ -2470,6 +2500,7 @@ impl Running {
             "issue_title": self.issue.title, "issue_url": self.issue.url, "state": self.issue.state,
             "repository": self.issue.repository,
             "workspace": { "path": self.workspace }, "session_id": self.session_id,
+            "output_id": self.monitor.output.id,
             "model": self.original_config.codex.model,
             "codex_app_server_pid": self.pid, "turn_count": self.turn_count,
             "last_event": self.last_event.as_ref().map(|event| &event.event),

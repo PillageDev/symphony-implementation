@@ -211,6 +211,11 @@ export function App() {
     setSelection({ identifier, title, url, failureId })
   }
 
+  function selectOutput(identifier: string, outputId: string, source: HTMLElement) {
+    issueTrigger.current = source
+    setSelection({ identifier, outputId })
+  }
+
   const connected = resource.status === "ready"
   const lockDashboard = useCallback(() => {
     setLocked(true)
@@ -295,6 +300,7 @@ export function App() {
         </div>}
         {hash === "#sessions" && <div className="dashboard-view">
           <AgentSessions snapshot={snapshot} loading={resource.status === "loading" && !snapshot} now={now} onSelect={selectIssue}
+            onOutput={selectOutput}
             canRunOnce={connected && !pending} onRunOnce={(identifier) => void dispatchAction({ identifier, runOnce: true })}
             heading={(tabs) => <PageHeading title="Agent sessions">
               {tabs && <div className="flex flex-wrap items-center gap-2">
@@ -314,7 +320,7 @@ export function App() {
           <Usage snapshot={snapshot} onSelect={selectIssue}
             heading={(action) => <PageHeading title="Usage & limits">{action}</PageHeading>} />
         </div>}
-        <IssuePanel selection={selection} now={now} onClose={() => setSelection(null)} restoreFocus={() => {
+        <IssuePanel selection={selection} now={now} snapshot={snapshot} onClose={() => setSelection(null)} restoreFocus={() => {
           if (issueTrigger.current?.isConnected && issueTrigger.current.getClientRects().length) issueTrigger.current.focus()
           else main.current?.focus()
         }} />

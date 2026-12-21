@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::Config,
+    output::Transcript,
     process::{self, ProcessGroup},
     remote::{RemoteWorker, WorkerStream},
     session_log::{Diagnostics, Phase, Source, StderrCapture},
@@ -46,6 +47,12 @@ pub struct Event {
 }
 
 pub type EventSink = Box<dyn Fn(Event) + Send + Sync>;
+
+pub struct SessionObserver {
+    pub events: EventSink,
+    pub diagnostics: Diagnostics,
+    pub output: std::sync::Arc<Transcript>,
+}
 
 enum ReadDeadline {
     Request(Instant),
@@ -113,6 +120,7 @@ pub struct Session {
     canonical_usage_seen: bool,
     events: EventSink,
     diagnostics: Diagnostics,
+    output: std::sync::Arc<Transcript>,
     stderr: Option<StderrCapture>,
 }
 
@@ -123,20 +131,19 @@ impl Session {
         temp_directory: &Path,
         title: &str,
         cancel: &CancellationToken,
-        events: EventSink,
-        diagnostics: Diagnostics,
+        observer: SessionObserver,
     ) -> Result<Self> {
         let api_key = login_key(config);
-        diagnostics.phase(Phase::Startup);
+        observer.diagnostics.phase(Phase::Startup);
         let launch = Self::launch(
             config,
             workspace,
             temp_directory,
             api_key.is_some(),
             cancel,
-            &diagnostics,
+            &observer.diagnostics,
         );
-        Self::connect(config, title, api_key, cancel, events, launch, diagnostics).await
+        Self::connect(config, title, api_key, cancel, launch, observer).await
     }
 
     pub async fn start_remote(
@@ -145,18 +152,17 @@ impl Session {
         issue: WorkspaceIssue,
         title: &str,
         cancel: &CancellationToken,
-        events: EventSink,
-        diagnostics: Diagnostics,
+        observer: SessionObserver,
     ) -> Result<Self> {
         let api_key = login_key(config);
-        diagnostics.phase(Phase::Remote);
+        observer.diagnostics.phase(Phase::Remote);
         let launch = worker
             .open(
                 config,
                 issue,
                 AppServer::new(config, api_key.is_some()),
                 cancel,
-                &diagnostics,
+                &observer.diagnostics,
             )
             .await
             .map(
@@ -180,9 +186,9 @@ impl Session {
                 },
             );
         if launch.is_ok() {
-            diagnostics.phase(Phase::Startup);
+            observer.diagnostics.phase(Phase::Startup);
         }
-        Self::connect(config, title, api_key, cancel, events, launch, diagnostics).await
+        Self::connect(config, title, api_key, cancel, launch, observer).await
     }
 
     pub fn workspace(&self) -> &Path {
@@ -194,10 +200,14 @@ impl Session {
         title: &str,
         api_key: Option<String>,
         cancel: &CancellationToken,
-        events: EventSink,
         launch: Result<Transport>,
-        diagnostics: Diagnostics,
+        observer: SessionObserver,
     ) -> Result<Self> {
+        let SessionObserver {
+            events,
+            diagnostics,
+            output,
+        } = observer;
         let Transport {
             child,
             stdin,
@@ -249,6 +259,7 @@ impl Session {
             canonical_usage_seen: false,
             events,
             diagnostics,
+            output,
             stderr,
         };
         if let Err(error) = session
@@ -633,6 +644,11 @@ impl Session {
             && thread != self.thread_id
         {
             return Ok(());
+        }
+        if !self.thread_id.is_empty()
+            && params["threadId"].as_str() == Some(self.thread_id.as_str())
+        {
+            self.output.observe(method, params);
         }
 
         match method {

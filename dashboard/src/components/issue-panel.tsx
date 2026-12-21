@@ -1,8 +1,9 @@
 import { ChevronRight, FolderOpen, Terminal } from "lucide-react"
 import { safeLink, useResource } from "@/api"
-import type { IssueDetails, SessionFailure } from "@/api"
+import type { IssueDetails, SessionFailure, Snapshot } from "@/api"
 import { age, eventLabel, number, retryDelay, time } from "@/format"
 import { ActivityList, Notice, StatusBadge, TrackerLink } from "./operations"
+import { SessionOutput } from "./session-output"
 import { Disclosure } from "./ui/collapsible"
 import { ScrollArea } from "./ui/scroll-area"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "./ui/sheet"
@@ -13,36 +14,42 @@ export interface IssueSelection {
   title?: string
   url?: string | null
   failureId?: string
+  outputId?: string
 }
 
-export function IssuePanel({ selection, now, onClose, restoreFocus }: {
+export function IssuePanel({ selection, now, snapshot, onClose, restoreFocus }: {
   selection: IssueSelection | null
   now: number
+  snapshot: Snapshot | null
   onClose: () => void
   restoreFocus: () => void
 }) {
-  const resource = useResource<IssueDetails>(selection && !selection.failureId ? encodeURIComponent(selection.identifier) : null)
+  const outputId = selection?.outputId
+  const resource = useResource<IssueDetails>(selection && !selection.failureId && !outputId ? encodeURIComponent(selection.identifier) : null)
   const details = resource.data
-  const failureId = selection?.failureId ?? details?.latest_failure_id
+  const failureId = outputId ? undefined : selection?.failureId ?? details?.latest_failure_id
   const failure = useResource<SessionFailure>(failureId ? `session-failures/${encodeURIComponent(failureId)}` : null)
   const url = safeLink(details?.issue_url || selection?.url || details?.running?.issue_url || details?.retry?.issue_url)
-  const headline = selection?.failureId ? "Session failure log" : details?.issue_title || selection?.title || details?.running?.issue_title || details?.retry?.issue_title || "Issue details"
+  const headline = outputId ? "Codex output" : selection?.failureId ? "Session failure log" : details?.issue_title || selection?.title || details?.running?.issue_title || details?.retry?.issue_title || "Issue details"
   const running = details?.running
   const retry = details?.retry
   const trackerState = details?.tracked?.state ?? running?.state
+  const outputRun = outputId ? snapshot?.running.find((run) => run.output_id === outputId) : undefined
+  const outputTokens = outputRun?.tokens ?? (outputId ? snapshot?.completed_sessions?.find((run) => run.output_id === outputId)?.tokens : undefined)
 
   return (
     <Sheet open={selection !== null} onOpenChange={(open) => { if (!open) onClose() }}>
-      <SheetContent className="detail-sheet" onCloseAutoFocus={(event) => {
+      <SheetContent className={outputId ? "detail-sheet codex-output-sheet" : "detail-sheet"} onCloseAutoFocus={(event) => {
         event.preventDefault()
         restoreFocus()
       }}>
         <SheetHeader className="detail-header">
           <div className="detail-id">{selection?.identifier}</div>
           <SheetTitle>{headline}</SheetTitle>
-          <SheetDescription>{selection?.failureId ? "Diagnostics for the failed attempt." : "Session and workspace activity for this issue."}</SheetDescription>
+          <SheetDescription>{outputId ? "Messages and tool output from this run." : selection?.failureId ? "Diagnostics for the failed attempt." : "Session and workspace activity for this issue."}</SheetDescription>
         </SheetHeader>
-        <ScrollArea className="detail-scroll" viewportProps={{ tabIndex: 0, role: "region", "aria-label": "Issue details" }}>
+        {outputId ? <SessionOutput key={outputId} outputId={outputId} live={Boolean(outputRun)} tokens={outputTokens} />
+          : <ScrollArea className="detail-scroll" viewportProps={{ tabIndex: 0, role: "region", "aria-label": "Issue details" }}>
           <div className="detail-content">
             {url && <TrackerLink url={url} />}
             {(selection?.failureId ? failure.status === "loading" : resource.status === "loading") && (
@@ -109,7 +116,7 @@ export function IssuePanel({ selection, now, onClose, restoreFocus }: {
               </>
             )}
           </div>
-        </ScrollArea>
+        </ScrollArea>}
       </SheetContent>
     </Sheet>
   )
