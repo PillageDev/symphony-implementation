@@ -75,6 +75,7 @@ export interface Snapshot {
   codex_totals: Tokens & { seconds_running: number }
   rate_limits?: unknown
   auth_required?: boolean
+  chat_available?: boolean
   health?: {
     status: "starting" | "healthy" | "degraded"
     last_poll_at?: string | null
@@ -114,8 +115,8 @@ export class ApiError extends Error {
   }
 }
 
-export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const timeout = AbortSignal.timeout(10_000)
+export async function request<T>(path: string, init: RequestInit = {}, timeoutMs = 10_000): Promise<T> {
+  const timeout = AbortSignal.timeout(timeoutMs)
   const response = await fetch(`/api/v1/${path}`, {
     ...init,
     credentials: "same-origin",

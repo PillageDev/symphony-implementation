@@ -242,6 +242,18 @@ struct RawWorkspace {
 }
 
 impl Config {
+    pub fn codex_api_key(&self) -> Option<String> {
+        ["CODEX_API_KEY", "OPENAI_API_KEY"]
+            .into_iter()
+            .filter(|name| !self.tracker.secret_env.iter().any(|secret| secret == name))
+            .find_map(|name| {
+                env::var(name)
+                    .ok()
+                    .map(|key| key.trim().to_owned())
+                    .filter(|key| !key.is_empty())
+            })
+    }
+
     pub fn parse(path: &Path, source: &str) -> Result<Self> {
         let (mut mapping, prompt) = split_workflow(source)?;
         let codex = mapping.get("codex").and_then(Value::as_mapping);

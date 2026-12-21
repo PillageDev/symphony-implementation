@@ -39,6 +39,7 @@ const IDLE_QUEUE_INTERVAL: Duration = Duration::from_secs(60);
 pub struct Snapshot {
     pub state: Value,
     pub issues: HashMap<String, Value>,
+    pub tracker: Option<Tracker>,
 }
 
 pub struct RepositoryUpdate {
@@ -1397,8 +1398,11 @@ impl Orchestrator {
             });
             issues.insert(issue.identifier.clone(), view);
         }
-        self.snapshots
-            .send_replace(Arc::new(Snapshot { state, issues }));
+        self.snapshots.send_replace(Arc::new(Snapshot {
+            state,
+            issues,
+            tracker: Some(self.tracker.clone()),
+        }));
     }
 }
 

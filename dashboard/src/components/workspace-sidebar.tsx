@@ -1,4 +1,4 @@
-import { Gauge, GitBranch, LayoutDashboard, LogOut, Server, Terminal } from "lucide-react"
+import { Gauge, GitBranch, LayoutDashboard, LogOut, MessageSquare, Server, Terminal } from "lucide-react"
 
 import { Brand, StatusBadge } from "./operations"
 import {
@@ -10,6 +10,7 @@ const navigation = [
   { href: "#overview", label: "Dispatch", icon: LayoutDashboard },
   { href: "#sessions", label: "Sessions", icon: Terminal },
   { href: "#usage", label: "Usage", icon: Gauge },
+  { href: "#chat", label: "Operator chat", icon: MessageSquare },
   { href: "#repositories", label: "Repositories", icon: GitBranch },
 ]
 

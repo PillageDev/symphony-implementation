@@ -12,6 +12,8 @@ use url::Url;
 
 use crate::config::{Config, GitHubRepository};
 
+pub mod chat;
+
 const PAGE_SIZE: usize = 50;
 const MAX_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -210,7 +212,10 @@ impl Tracker {
         let mut cursor = None;
         loop {
             let data = self
-                .request(json!({"filter": filter, "first": PAGE_SIZE, "after": cursor}))
+                .request(
+                    LOOKUP,
+                    json!({"filter": filter, "first": PAGE_SIZE, "after": cursor}),
+                )
                 .await?;
             let connection = &data["issues"];
             let rows = connection["nodes"]
@@ -252,7 +257,7 @@ impl Tracker {
         }
     }
 
-    async fn request(&self, variables: Value) -> Result<Value, TrackerError> {
+    async fn request(&self, query: &str, variables: Value) -> Result<Value, TrackerError> {
         if self
             .cooldown_until
             .lock()
@@ -266,7 +271,7 @@ impl Tracker {
             .client
             .post(settings.endpoint.as_str())
             .header(reqwest::header::AUTHORIZATION, settings.api_key.as_str())
-            .json(&json!({"query": LOOKUP, "variables": variables}))
+            .json(&json!({"query": query, "variables": variables}))
             .send()
             .await
             .map_err(network_error)?;

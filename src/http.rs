@@ -1,8 +1,6 @@
 use std::{
     collections::HashMap,
     env,
-    fs::File,
-    io::Read,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -11,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Body,
     extract::{DefaultBodyLimit, Path, Request, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -30,6 +28,7 @@ use tokio::{
 };
 
 use crate::{
+    chat::{Chat, ChatError, ChatRequest, Decision, MAX_CHAT_BODY, Operator, random_id},
     config::{MAX_REPOSITORY_SETTINGS_BYTES, validate_repository_routes},
     orchestrator::{Refresh, RepositoryUpdate, RepositoryUpdateError, Snapshot},
 };
@@ -45,6 +44,7 @@ struct AppState {
     repository_updates: mpsc::Sender<RepositoryUpdate>,
     assets: PathBuf,
     auth: Arc<Auth>,
+    chat: Arc<Chat>,
 }
 
 struct Auth {
@@ -58,6 +58,7 @@ pub async fn bind(
     snapshots: watch::Receiver<Arc<Snapshot>>,
     refresh: Arc<Refresh>,
     repository_updates: mpsc::Sender<RepositoryUpdate>,
+    chat: Arc<Chat>,
 ) -> Result<(TcpListener, Router)> {
     let token = env::var("SYMPHONY_DASHBOARD_TOKEN").unwrap_or_default();
     let token = token.trim();
@@ -73,6 +74,7 @@ pub async fn bind(
         snapshots,
         refresh,
         repository_updates,
+        chat,
         assets: env::var_os("SYMPHONY_DASHBOARD_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("dashboard/dist")),
@@ -85,6 +87,11 @@ pub async fn bind(
         .route("/state", get(state_view))
         .route("/{identifier}", get(issue_view))
         .route("/refresh", post(refresh_now))
+        .route(
+            "/chat",
+            post(chat_turn).layer(DefaultBodyLimit::max(MAX_CHAT_BODY)),
+        )
+        .route("/chat/decision", post(chat_decision))
         .route(
             "/settings/repositories",
             put(update_repositories).layer(DefaultBodyLimit::max(MAX_REPOSITORY_SETTINGS_BYTES)),
@@ -118,7 +125,60 @@ async fn state_view(State(app): State<AppState>) -> Response {
         );
     }
     view["auth_required"] = json!(app.auth.expected.is_some());
+    view["chat_available"] = json!(app.chat.available());
     Json(view).into_response()
+}
+
+async fn chat_turn(
+    State(app): State<AppState>,
+    Extension(operator): Extension<Operator>,
+    request: Result<Json<ChatRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match request {
+        Ok(request) => request,
+        Err(error) => return api_error(error.status(), "invalid_request", "Send a chat question."),
+    };
+    let snapshot = Arc::clone(&app.snapshots.borrow());
+    match app.chat.answer(operator, &snapshot, request).await {
+        Ok(reply) => Json(reply).into_response(),
+        Err(error) => chat_error(error),
+    }
+}
+
+async fn chat_decision(
+    State(app): State<AppState>,
+    Extension(operator): Extension<Operator>,
+    request: Result<Json<Decision>, JsonRejection>,
+) -> Response {
+    let Json(request) = match request {
+        Ok(request) => request,
+        Err(error) => {
+            return api_error(
+                error.status(),
+                "invalid_request",
+                "Send a proposal decision.",
+            );
+        }
+    };
+    let snapshot = Arc::clone(&app.snapshots.borrow());
+    match app.chat.decide(operator, &snapshot, request).await {
+        Ok(Some(result)) => {
+            app.refresh.queue();
+            Json(result).into_response()
+        }
+        Ok(None) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => chat_error(error),
+    }
+}
+
+fn chat_error(error: ChatError) -> Response {
+    let (status, code) = match error {
+        ChatError::Input(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_chat_request"),
+        ChatError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "chat_unavailable"),
+        ChatError::Conflict(_) => (StatusCode::CONFLICT, "chat_proposal_conflict"),
+        ChatError::Upstream(_) => (StatusCode::BAD_GATEWAY, "chat_upstream_error"),
+    };
+    api_error(status, code, error.message())
 }
 
 async fn issue_view(State(app): State<AppState>, Path(identifier): Path<String>) -> Response {
@@ -258,21 +318,13 @@ async fn sign_in(
     if !app.auth.token_valid(credentials.token.trim()) {
         return unauthorized();
     }
-    let mut random = [0u8; 32];
-    if File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut random))
-        .is_err()
-    {
+    let Ok(key) = random_id() else {
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "session_unavailable",
             "Could not create a session",
         );
-    }
-    let key: String = random
-        .into_iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    };
     let now = Instant::now();
     let mut sessions = app
         .auth
@@ -319,19 +371,25 @@ fn cookie_response(headers: &HeaderMap, key: &str, max_age: u64) -> Response {
     response
 }
 
-async fn authorize(State(app): State<AppState>, request: Request, next: Next) -> Response {
+async fn authorize(State(app): State<AppState>, mut request: Request, next: Next) -> Response {
     let headers = request.headers();
-    if app.auth.expected.is_none()
-        || headers
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .is_some_and(|token| app.auth.token_valid(token))
-        || session_cookie(headers).is_some_and(|key| app.auth.session_valid(key))
+    let operator = if app.auth.expected.is_none() {
+        [0; 32]
+    } else if let Some(session) = session_cookie(headers).filter(|key| app.auth.session_valid(key))
     {
-        return next.run(request).await;
-    }
-    unauthorized()
+        digest(session)
+    } else if let Some(token) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|token| app.auth.token_valid(token))
+    {
+        digest(token)
+    } else {
+        return unauthorized();
+    };
+    request.extensions_mut().insert(Operator(operator));
+    next.run(request).await
 }
 
 impl Auth {
