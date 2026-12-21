@@ -167,6 +167,7 @@ impl Default for Hooks {
 pub struct Agent {
     pub max_concurrent_agents: usize,
     pub max_turns: u32,
+    pub max_runs_per_issue: u32,
     pub max_retry_backoff_ms: u64,
     #[serde(deserialize_with = "state_limits")]
     pub max_concurrent_agents_by_state: HashMap<String, usize>,
@@ -180,6 +181,7 @@ impl Default for Agent {
         Self {
             max_concurrent_agents: 10,
             max_turns: 20,
+            max_runs_per_issue: 3,
             max_retry_backoff_ms: 300_000,
             max_concurrent_agents_by_state: HashMap::new(),
             max_total_tokens: None,
@@ -327,7 +329,10 @@ impl Config {
         for (field, value) in [
             ("polling.interval_ms", self.polling.interval_ms),
             ("hooks.timeout_ms", self.hooks.timeout_ms),
-            ("agent.max_turns", u64::from(self.agent.max_turns)),
+            (
+                "agent.max_runs_per_issue",
+                u64::from(self.agent.max_runs_per_issue),
+            ),
             (
                 "agent.max_retry_backoff_ms",
                 self.agent.max_retry_backoff_ms,
@@ -714,6 +719,7 @@ fn expand_sections(mapping: &mut Mapping) -> Result<()> {
             &[
                 "max_concurrent_agents",
                 "max_turns",
+                "max_runs_per_issue",
                 "max_retry_backoff_ms",
                 "max_total_tokens",
                 "max_tokens_per_run",

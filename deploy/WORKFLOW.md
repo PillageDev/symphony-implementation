@@ -23,6 +23,7 @@ hooks:
 agent:
   max_concurrent_agents: $SYMPHONY_MAX_CONCURRENT_AGENTS
   max_turns: 4
+  max_runs_per_issue: 3
   max_tokens_per_run: 250000
   max_daily_tokens: 1000000
 codex:

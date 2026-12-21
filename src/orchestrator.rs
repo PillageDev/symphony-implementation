@@ -34,6 +34,7 @@ use crate::{
 };
 
 const CONTINUE_DELAY: Duration = Duration::from_secs(1);
+const RUN_LIMIT_REACHED: &str = "Issue run limit reached";
 const MAX_HISTORY: usize = 128;
 const MAX_EVENTS: usize = 80;
 const QUEUE_DISPLAY_LIMIT: usize = 40;
@@ -75,6 +76,10 @@ pub enum DashboardCommand {
     RetryNow {
         reply: oneshot::Sender<usize>,
     },
+    RunOnce {
+        identifier: String,
+        reply: DispatchReply,
+    },
     CleanWorkspaces {
         reply: oneshot::Sender<()>,
     },
@@ -85,6 +90,7 @@ type DispatchReply = oneshot::Sender<Result<(), DispatchError>>;
 pub enum DispatchError {
     Conflict(&'static str),
     TrackerUnavailable,
+    RunLedgerUnavailable,
 }
 
 pub enum RepositoryUpdateError {
@@ -378,6 +384,7 @@ pub struct Orchestrator {
     running: HashMap<String, Running>,
     retries: HashMap<String, Retry>,
     deliveries: BTreeMap<String, GitHubRepository>,
+    issue_runs: BTreeMap<String, u32>,
     delivery_dirty: bool,
     next_delivery_restore: Instant,
     cleaning: HashSet<String>,
@@ -430,6 +437,9 @@ impl Orchestrator {
         let deliveries = ledger
             .load_deliveries()
             .context("Could not read pending deliveries")?;
+        let issue_runs = ledger
+            .load_issue_runs()
+            .context("Could not read issue run counts")?;
         if let Some(routes) = ledger.load_repository_routes()? {
             let workspace = &mut Arc::make_mut(&mut config).workspace;
             workspace.repositories = routes;
@@ -464,6 +474,7 @@ impl Orchestrator {
             running: HashMap::new(),
             retries: HashMap::new(),
             deliveries,
+            issue_runs,
             delivery_dirty: false,
             next_delivery_restore: Instant::now(),
             cleaning: HashSet::new(),
@@ -600,6 +611,7 @@ impl Orchestrator {
                 .iter()
                 .filter(|(id, retry)| {
                     retry.expedited
+                        && !self.retry_held(retry)
                         && !self.cleaning.contains(*id)
                         && (retry.kind == RetryKind::Delivery
                             || (capacity
@@ -625,6 +637,12 @@ impl Orchestrator {
                 .iter()
                 .filter(|(_, entry)| !matches!(entry.stop, Some(Stop::Terminal | Stop::Released)))
                 .map(|(id, _)| id.clone())
+                .chain(
+                    self.retries
+                        .iter()
+                        .filter(|(_, retry)| self.retry_held(retry))
+                        .map(|(id, _)| id.clone()),
+                )
                 .collect();
             self.tracker_jobs.spawn(async move {
                 let result = tracker.fetch_issues_by_ids(&ids).await;
@@ -639,7 +657,10 @@ impl Orchestrator {
             .retries
             .iter()
             .filter(|(id, entry)| {
-                !entry.expedited && entry.due <= now && !self.cleaning.contains(*id)
+                !entry.expedited
+                    && !self.retry_held(entry)
+                    && entry.due <= now
+                    && !self.cleaning.contains(*id)
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -790,7 +811,7 @@ impl Orchestrator {
                                 && !self.is_claimed(&issue)
                                 && self.has_state_capacity(&issue.state)
                             {
-                                self.dispatch(issue, None);
+                                let _ = self.dispatch(issue, None);
                             }
                         }
                     }
@@ -859,6 +880,9 @@ impl Orchestrator {
                 let count = self.expedite_failed_retries();
                 let _ = reply.send(count);
             }
+            DashboardCommand::RunOnce { identifier, reply } if !reply.is_closed() => {
+                let _ = reply.send(self.grant_run(&identifier));
+            }
             DashboardCommand::CleanWorkspaces { reply } if !reply.is_closed() => {
                 self.clean_finished_workspaces();
                 let _ = reply.send(());
@@ -871,8 +895,11 @@ impl Orchestrator {
         let now = Instant::now();
         let utc_now = Utc::now();
         let mut count = 0;
-        for retry in self.retries.values_mut() {
-            if retry.error.is_some() && !retry.expedited {
+        let limit = self.config.agent.max_runs_per_issue;
+        for (id, retry) in &mut self.retries {
+            let held = retry.kind == RetryKind::Run
+                && self.issue_runs.get(id).copied().unwrap_or(0) >= limit;
+            if retry.error.is_some() && !retry.expedited && !held {
                 retry.expedited = true;
                 retry.due = now;
                 retry.due_at = utc_now;
@@ -883,6 +910,59 @@ impl Orchestrator {
             self.publish();
         }
         count
+    }
+
+    fn run_limit_reached(&self, id: &str) -> bool {
+        self.issue_runs.get(id).copied().unwrap_or(0) >= self.config.agent.max_runs_per_issue
+    }
+
+    fn retry_held(&self, retry: &Retry) -> bool {
+        retry.kind == RetryKind::Run && self.run_limit_reached(&retry.issue.id)
+    }
+
+    fn set_issue_runs(&mut self, id: &str, count: u32) -> Result<(), DispatchError> {
+        let mut next = self.issue_runs.clone();
+        if count == 0 {
+            next.remove(id);
+        } else {
+            next.insert(id.to_owned(), count);
+        }
+        if next == self.issue_runs {
+            return Ok(());
+        }
+        let saved = self.ledger.save_issue_runs(&next);
+        if saved.is_ok()
+            || self
+                .ledger
+                .load_issue_runs()
+                .is_ok_and(|saved| saved == next)
+        {
+            self.issue_runs = next;
+        }
+        saved.map_err(|error| {
+            tracing::warn!(%error, "Could not save issue run count");
+            DispatchError::RunLedgerUnavailable
+        })
+    }
+
+    fn grant_run(&mut self, identifier: &str) -> Result<(), DispatchError> {
+        let id = self
+            .retries
+            .values()
+            .find(|retry| {
+                retry.issue.identifier.eq_ignore_ascii_case(identifier) && self.retry_held(retry)
+            })
+            .map(|retry| retry.issue.id.clone())
+            .ok_or(DispatchError::Conflict("This issue is not on hold."))?;
+        self.set_issue_runs(&id, self.config.agent.max_runs_per_issue.saturating_sub(1))?;
+        let retry = self.retries.get_mut(&id).expect("held retry still exists");
+        retry.due = Instant::now();
+        retry.due_at = Utc::now();
+        retry.expedited = true;
+        let issue = retry.issue.clone();
+        self.record(&issue, "run_granted", "Operator granted one more run");
+        self.publish();
+        Ok(())
     }
 
     fn manual_candidate(&self, identifier: &str) -> Result<QueueIssue, DispatchError> {
@@ -954,7 +1034,7 @@ impl Orchestrator {
                 "Dispatch is paused or no agent slots are available for this issue.",
             ));
         }
-        self.dispatch(issue, None);
+        self.dispatch(issue, None)?;
         self.publish();
         Ok(())
     }
@@ -969,11 +1049,20 @@ impl Orchestrator {
         issues.retain(|issue| tracker_eligible(&self.config, issue) && !self.is_claimed(issue));
         let eligible = issues.len();
         issues.retain(|issue| !issue.repository_blocked);
+        let repository_blocked = eligible - issues.len();
+        issues.retain(|issue| {
+            if self.run_limit_reached(&issue.id) {
+                self.retry(issue.clone(), self.config.clone(), 1, None, RetryKind::Run);
+                false
+            } else {
+                true
+            }
+        });
         issues.sort_by(dispatch_order);
         self.candidates = Some(CandidateSnapshot {
             captured_at: Utc::now(),
             captured: Instant::now(),
-            repository_blocked: eligible - issues.len(),
+            repository_blocked,
             issues: issues.iter().map(QueueIssue::from).collect(),
         });
         if !self.has_global_capacity() {
@@ -1017,13 +1106,32 @@ impl Orchestrator {
             .map(|issue| (issue.id.clone(), issue))
             .collect();
         for id in ids {
-            let Some(entry) = self.running.get_mut(&id) else {
-                continue;
-            };
-            if let Some(issue) = found.remove(&id) {
-                entry.refresh_issue(&self.config, issue);
-            } else {
-                stop(entry, Stop::Released);
+            if let Some(entry) = self.running.get_mut(&id) {
+                if let Some(issue) = found.remove(&id) {
+                    entry.refresh_issue(&self.config, issue);
+                } else {
+                    stop(entry, Stop::Released);
+                }
+            } else if let Some(mut retry) = self.retries.remove(&id) {
+                if !self.retry_held(&retry) {
+                    self.retries.insert(id, retry);
+                    continue;
+                }
+                let Some(issue) = found.remove(&id) else {
+                    self.release(&retry.issue, "Issue is no longer visible");
+                    continue;
+                };
+                if contains_state(&self.config.tracker.terminal_states, &issue.state) {
+                    self.cleanup(issue.clone(), retry.workspace_config);
+                    self.release(&issue, "Issue reached a terminal state");
+                } else if !is_runnable(&self.config, &issue)
+                    || issue.repository != retry.issue.repository
+                {
+                    self.release(&issue, "Issue is no longer eligible");
+                } else {
+                    retry.issue = issue;
+                    self.retries.insert(id, retry);
+                }
             }
         }
     }
@@ -1084,7 +1192,15 @@ impl Orchestrator {
                 && self.has_state_capacity(&issue.state)
                 && !self.is_claimed(&issue)
             {
-                self.dispatch(issue, Some(retry.attempt));
+                if self.dispatch(issue.clone(), Some(retry.attempt)).is_err() {
+                    self.retry(
+                        issue,
+                        retry.workspace_config,
+                        retry.attempt,
+                        Some("Could not reserve the next run".into()),
+                        RetryKind::Run,
+                    );
+                }
             } else if retry.expedited && !self.is_claimed(&issue) {
                 // A free slot can wake this retry immediately. Recheck its tracker
                 // state periodically if its current state stays at capacity.
@@ -1242,8 +1358,19 @@ impl Orchestrator {
         self.publish();
     }
 
-    fn dispatch(&mut self, issue: Issue, attempt: Option<u32>) {
+    fn dispatch(&mut self, issue: Issue, attempt: Option<u32>) -> Result<(), DispatchError> {
         let id = issue.id.clone();
+        if self.run_limit_reached(&id) {
+            return Err(DispatchError::Conflict(RUN_LIMIT_REACHED));
+        }
+        self.set_issue_runs(
+            &id,
+            self.issue_runs
+                .get(&id)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1),
+        )?;
         let monitor = Monitor::new(self.monitor_signal.clone());
         let cancel = CancellationToken::new();
         let worker = Worker {
@@ -1290,6 +1417,7 @@ impl Orchestrator {
         known.retry_attempt = attempt;
         known.last_error = None;
         self.record(&issue, "attempt_started", "Preparing workspace");
+        Ok(())
     }
 
     fn worker_done(
@@ -1381,7 +1509,9 @@ impl Orchestrator {
         };
         self.dashboard_history.finish(
             &entry,
-            if failure.is_some() {
+            if self.run_limit_reached(&entry.issue.id) {
+                "On hold"
+            } else if failure.is_some() {
                 "Retry scheduled"
             } else {
                 "Continued"
@@ -1479,6 +1609,7 @@ impl Orchestrator {
             CONTINUE_DELAY
         };
         let error = error.map(|error| self.redact(error));
+        let held = kind == RetryKind::Run && self.run_limit_reached(&issue.id);
         let known = self.known(&issue);
         known.status = "retrying";
         known.retry_attempt = Some(attempt);
@@ -1486,10 +1617,14 @@ impl Orchestrator {
         self.record(
             &issue,
             "retry_scheduled",
-            error.as_deref().unwrap_or(match kind {
-                RetryKind::Run => "Continuation queued",
-                RetryKind::Delivery => "Pull request delivery queued",
-            }),
+            if held {
+                RUN_LIMIT_REACHED
+            } else {
+                error.as_deref().unwrap_or(match kind {
+                    RetryKind::Run => "Continuation queued",
+                    RetryKind::Delivery => "Pull request delivery queued",
+                })
+            },
         );
         self.retries.insert(
             issue.id.clone(),
@@ -1522,6 +1657,7 @@ impl Orchestrator {
             return;
         }
         let id = issue.id.clone();
+        let _ = self.set_issue_runs(&id, 0);
         let remote = self.remote.clone();
         let task = self.cleanup_jobs.spawn(async move {
             if let Err(error) = remove_workspace(&config, remote.as_deref(), &issue).await {
@@ -2183,7 +2319,7 @@ impl Orchestrator {
         let mut running = self.running.values().collect::<Vec<_>>();
         running.sort_by_key(|entry| entry.started);
         let mut retrying = self.retries.values().collect::<Vec<_>>();
-        retrying.sort_by_key(|entry| entry.due);
+        retrying.sort_by_key(|entry| (self.retry_held(entry), entry.due));
         let error = self
             .reload_error
             .as_deref()
@@ -2208,7 +2344,7 @@ impl Orchestrator {
             "counts": { "running": running.len(), "retrying": retrying.len() },
             "dispatch_paused": self.dispatch_paused,
             "running": running.iter().map(|entry| entry.view()).collect::<Vec<_>>(),
-            "retrying": retrying.iter().map(|entry| entry.view()).collect::<Vec<_>>(),
+            "retrying": retrying.iter().map(|entry| entry.view(self.retry_held(entry))).collect::<Vec<_>>(),
             "codex_totals": {
                 "input_tokens": self.totals.input_tokens, "output_tokens": self.totals.output_tokens,
                 "total_tokens": self.totals.total_tokens, "seconds_running": seconds,
@@ -2258,7 +2394,7 @@ impl Orchestrator {
                 "workspace": { "path": record.workspace },
                 "attempts": { "restart_count": record.attempts.saturating_sub(1),
                     "current_retry_attempt": record.retry_attempt },
-                "running": active.map(Running::view), "retry": retry.map(Retry::view),
+                "running": active.map(Running::view), "retry": retry.map(|retry| retry.view(self.retry_held(retry))),
                 "latest_failure_id": latest_failures.get(issue.identifier.as_str()),
                 "recent_events": record.events, "last_error": record.last_error,
                 "tracked": { "state": issue.state, "labels": issue.labels, "priority": issue.priority },
@@ -2345,7 +2481,7 @@ impl Running {
 }
 
 impl Retry {
-    fn view(&self) -> Value {
+    fn view(&self, held: bool) -> Value {
         json!({
             "issue_id": self.issue.id, "issue_identifier": self.issue.identifier,
             "issue_title": self.issue.title, "issue_url": self.issue.url, "state": self.issue.state,
@@ -2353,6 +2489,7 @@ impl Retry {
             "attempt": self.attempt, "due_at": self.due_at, "error": self.error,
             "expedited": self.expedited,
             "delivery": self.kind == RetryKind::Delivery,
+            "held": held,
         })
     }
 }

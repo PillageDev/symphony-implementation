@@ -79,7 +79,7 @@ export function IssuePanel({ selection, now, onClose, restoreFocus }: {
                     </>}
                     {retry && <>
                       <div><dt>Attempt</dt><dd>{number(retry.attempt)}</dd></div>
-                      <div><dt>Next retry</dt><dd>{retry.expedited ? "Queued" : `${retryDelay(retry.due_at, now)} (${time(retry.due_at)})`}</dd></div>
+                      <div><dt>Next retry</dt><dd>{retry.held ? "On hold · issue run limit reached" : retry.expedited ? "Queued" : `${retryDelay(retry.due_at, now)} (${time(retry.due_at)})`}</dd></div>
                       {retry.delivery
                         ? <div><dt>Delivery status</dt><dd>{retry.error || "Pull request delivery queued"}</dd></div>
                         : retry.error && !failure.data && <div><dt>Retry reason</dt><dd>{retry.error}</dd></div>}

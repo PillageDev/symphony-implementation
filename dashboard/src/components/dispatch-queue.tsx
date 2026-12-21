@@ -20,7 +20,8 @@ export function QueueSummary({ snapshot, reachable, now }: {
   const queue = snapshot?.dispatch_queue
   const running = snapshot?.counts.running
   const capacity = snapshot?.limits?.max_concurrent_agents
-  const nextRetry = snapshot?.retrying[0]
+  const nextRetry = snapshot?.retrying.find((issue) => !issue.held)
+  const held = snapshot?.retrying.filter((issue) => issue.held).length ?? 0
   const retrying = snapshot?.counts.retrying
   const paused = snapshot?.dispatch_paused
   const stale = queue?.stale || !reachable
@@ -47,7 +48,7 @@ export function QueueSummary({ snapshot, reachable, now }: {
         </dd>
         <dd className="metric-caption">{paused ? "Dispatch paused" : nextRetry
           ? nextRetry.expedited ? "Queued to retry" : nextRetry.error ? "Auto-resuming on backoff" : "Waiting to continue"
-          : retrying === 0 ? "No retries scheduled" : "Awaiting scheduler data"}</dd>
+          : held > 0 ? `${number(held)} on hold` : retrying === 0 ? "No retries scheduled" : "Awaiting scheduler data"}</dd>
       </div>
     </dl>
   )
