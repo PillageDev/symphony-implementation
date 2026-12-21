@@ -18,7 +18,23 @@ pub struct ThreadHistory {
     cache: Mutex<Option<Archive>>,
 }
 
-type Archive = BTreeMap<String, SavedThread>;
+type Archive = BTreeMap<String, ArchiveEntry>;
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum ArchiveEntry {
+    Live(SavedThread),
+    Deleted { deleted_revision: u64 },
+}
+
+impl ArchiveEntry {
+    fn live(&self) -> Option<&SavedThread> {
+        match self {
+            Self::Live(thread) => Some(thread),
+            Self::Deleted { .. } => None,
+        }
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct SavedThread {
@@ -119,8 +135,13 @@ impl ThreadHistory {
 
     pub fn list(&self) -> Result<Vec<SavedThread>, HistoryError> {
         let mut cache = self.cache.lock().map_err(|_| HistoryError::Storage)?;
-        self.load(&mut cache)
-            .map(|threads| threads.values().cloned().collect())
+        self.load(&mut cache).map(|threads| {
+            threads
+                .values()
+                .filter_map(ArchiveEntry::live)
+                .cloned()
+                .collect()
+        })
     }
 
     pub fn save(&self, id: &str, update: ThreadUpdate) -> Result<u64, HistoryError> {
@@ -147,7 +168,11 @@ impl ThreadHistory {
         }
         let mut cache = self.cache.lock().map_err(|_| HistoryError::Storage)?;
         let threads = self.load(&mut cache)?;
-        let current = threads.get(id);
+        let current = match threads.get(id) {
+            Some(ArchiveEntry::Live(thread)) => Some(thread),
+            Some(ArchiveEntry::Deleted { .. }) => return Err(HistoryError::Conflict),
+            None => None,
+        };
         let next_revision = revision
             .unwrap_or_default()
             .checked_add(1)
@@ -164,28 +189,56 @@ impl ThreadHistory {
             return Err(HistoryError::Conflict);
         }
 
-        let previous = threads.insert(
+        threads.insert(
             id.to_owned(),
-            SavedThread {
+            ArchiveEntry::Live(SavedThread {
                 revision: next_revision,
                 thread,
+            }),
+        );
+        self.flush(&mut cache)?;
+        Ok(next_revision)
+    }
+
+    pub fn delete(&self, id: &str, revision: u64) -> Result<(), HistoryError> {
+        if !valid_id(id) || revision == 0 {
+            return Err(HistoryError::Invalid);
+        }
+        let mut cache = self.cache.lock().map_err(|_| HistoryError::Storage)?;
+        let threads = self.load(&mut cache)?;
+        let Some(current) = threads.get(id).and_then(ArchiveEntry::live) else {
+            return Ok(());
+        };
+        if current.revision != revision {
+            return Err(HistoryError::Conflict);
+        }
+
+        // Keep only a revision marker, so retrying an old save cannot recreate a deleted thread.
+        threads.insert(
+            id.to_owned(),
+            ArchiveEntry::Deleted {
+                deleted_revision: revision,
             },
         );
-        let data = serde_json::to_vec(threads).map_err(|_| HistoryError::Storage)?;
-        if data.len() + 1 > MAX_HISTORY_BYTES {
-            if let Some(previous) = previous {
-                threads.insert(id.to_owned(), previous);
-            } else {
-                threads.remove(id);
+        self.flush(&mut cache)
+    }
+
+    fn flush(&self, cache: &mut Option<Archive>) -> Result<(), HistoryError> {
+        let result = (|| {
+            let data = serde_json::to_vec(cache.as_ref().ok_or(HistoryError::Storage)?)
+                .map_err(|_| HistoryError::Storage)?;
+            if data.len() + 1 > MAX_HISTORY_BYTES {
+                return Err(HistoryError::Full);
             }
-            return Err(HistoryError::Full);
-        }
-        if self.ledger.save_thread_history(&data).is_err() {
-            // An atomic rename may have finished before a directory sync failed.
+            self.ledger
+                .save_thread_history(&data)
+                .map_err(|_| HistoryError::Storage)
+        })();
+        if result.is_err() {
+            // Reload the authoritative file if writing was rejected or the final sync failed.
             *cache = None;
-            return Err(HistoryError::Storage);
         }
-        Ok(next_revision)
+        result
     }
 
     fn load<'a>(&self, cache: &'a mut Option<Archive>) -> Result<&'a mut Archive, HistoryError> {

@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Extension, Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Path, Request, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -106,7 +106,9 @@ pub async fn bind(
         .route("/chat/threads", get(list_threads))
         .route(
             "/chat/threads/{id}",
-            put(save_thread).layer(DefaultBodyLimit::max(MAX_THREAD_BODY)),
+            put(save_thread)
+                .layer(DefaultBodyLimit::max(MAX_THREAD_BODY))
+                .delete(delete_thread),
         )
         .route(
             "/settings/repositories",
@@ -173,6 +175,33 @@ async fn save_thread(
             StatusCode::INSUFFICIENT_STORAGE,
             "thread_history_full",
             "The server’s saved conversation history is full.",
+        ),
+        _ => thread_storage_error(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteThread {
+    revision: u64,
+}
+
+async fn delete_thread(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    Query(input): Query<DeleteThread>,
+) -> Response {
+    match tokio::task::spawn_blocking(move || app.thread_history.delete(&id, input.revision)).await
+    {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(HistoryError::Conflict)) => api_error(
+            StatusCode::CONFLICT,
+            "thread_changed",
+            "This thread was updated in another tab. Review the latest version before deleting it.",
+        ),
+        Ok(Err(HistoryError::Invalid)) => api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_thread",
+            "The thread identifier or revision is invalid.",
         ),
         _ => thread_storage_error(),
     }
