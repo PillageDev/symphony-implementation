@@ -1,4 +1,4 @@
-import { ArrowRight, Eye, EyeOff, GitBranch, KeyRound, RefreshCw } from "lucide-react"
+import { ArrowRight, Eye, EyeOff, GitBranch, KeyRound, RefreshCw, RotateCcw } from "lucide-react"
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import type { CSSProperties, FormEvent, ReactNode } from "react"
 import { ApiError, request, useResource } from "./api"
@@ -145,7 +145,7 @@ export function App() {
     return () => clearTimeout(timer)
   }, [actionMessage])
 
-  async function dispatchAction(action: "refresh" | "pause" | "resume" | { identifier: string }) {
+  async function dispatchAction(action: "refresh" | "pause" | "resume" | "retry" | { identifier: string }) {
     if (pending) return
     setPending(true)
     setActionMessage("")
@@ -154,6 +154,9 @@ export function App() {
       if (action === "refresh") {
         const response = await request<{ coalesced: boolean }>("refresh", { method: "POST" })
         setActionMessage(response.coalesced ? "A tracker sync is already queued." : "Tracker sync queued.")
+      } else if (action === "retry") {
+        const { count } = await request<{ count: number }>("retries/now", { method: "POST" })
+        setActionMessage(count === 0 ? "No failed runs to queue." : `${count} ${count === 1 ? "retry" : "retries"} queued.${paused ? " Resume dispatch to start them." : ""}`)
       } else if (typeof action === "object") {
         const { identifier } = action
         await request<void>(`dispatch/${encodeURIComponent(identifier)}`, {
@@ -279,7 +282,19 @@ export function App() {
         </div>}
         {hash === "#sessions" && <div className="dashboard-view">
           <AgentSessions snapshot={snapshot} loading={resource.status === "loading" && !snapshot} now={now} onSelect={selectIssue}
-            heading={(action) => <PageHeading title="Agent sessions">{action}</PageHeading>} />
+            heading={(tabs) => <PageHeading title="Agent sessions">
+              {tabs && <div className="flex flex-wrap items-center gap-2">
+                {tabs}
+                <div className="refresh-controls">
+                  <Button type="button" variant="secondary" size="sm"
+                    disabled={!connected || pending || !snapshot?.retrying.some((issue) => issue.error && !issue.expedited)}
+                    onClick={() => void dispatchAction("retry")}>
+                    <RotateCcw aria-hidden="true" /> Retry all now
+                  </Button>
+                  <span className="refresh-message" role="status">{actionMessage}</span>
+                </div>
+              </div>}
+            </PageHeading>} />
         </div>}
         {hash === "#usage" && <div className="dashboard-view">
           <Usage snapshot={snapshot} onSelect={selectIssue}

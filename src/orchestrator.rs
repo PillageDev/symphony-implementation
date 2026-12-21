@@ -63,6 +63,9 @@ pub enum DashboardCommand {
         identifier: String,
         reply: DispatchReply,
     },
+    RetryNow {
+        reply: oneshot::Sender<usize>,
+    },
 }
 
 type DispatchReply = oneshot::Sender<Result<(), DispatchError>>;
@@ -132,6 +135,7 @@ struct Retry {
     due: Instant,
     due_at: DateTime<Utc>,
     error: Option<String>,
+    expedited: bool,
 }
 
 struct KnownIssue {
@@ -504,11 +508,27 @@ impl Orchestrator {
         if !self.tracker_jobs.is_empty() {
             return;
         }
+        let now = Instant::now();
+        if self.has_global_capacity() {
+            let expedited = self
+                .retries
+                .iter()
+                .filter(|(id, retry)| {
+                    retry.expedited
+                        && !self.cleaning.contains(*id)
+                        && (retry.due <= now || self.has_state_capacity(&retry.issue.state))
+                })
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            if !expedited.is_empty() {
+                self.refresh_retries(expedited);
+                return;
+            }
+        }
         let refresh_requested = self.refresh.pending.swap(false, AtomicOrdering::AcqRel);
         if refresh_requested {
-            self.next_poll = Instant::now();
+            self.next_poll = now;
         }
-        let now = Instant::now();
         let tracker = self.tracker.clone();
         let revision = self.revision;
         if now >= self.next_poll {
@@ -530,15 +550,23 @@ impl Orchestrator {
         let ids: Vec<_> = self
             .retries
             .iter()
-            .filter(|(id, entry)| entry.due <= now && !self.cleaning.contains(*id))
+            .filter(|(id, entry)| {
+                !entry.expedited && entry.due <= now && !self.cleaning.contains(*id)
+            })
             .map(|(id, _)| id.clone())
             .collect();
         if !ids.is_empty() {
-            self.tracker_jobs.spawn(async move {
-                let result = tracker.fetch_issues_by_ids(&ids).await;
-                TrackerJob::Retries(revision, ids, result)
-            });
+            self.refresh_retries(ids);
         }
+    }
+
+    fn refresh_retries(&mut self, ids: Vec<String>) {
+        let tracker = self.tracker.clone();
+        let revision = self.revision;
+        self.tracker_jobs.spawn(async move {
+            let result = tracker.fetch_issues_by_ids(&ids).await;
+            TrackerJob::Retries(revision, ids, result)
+        });
     }
 
     fn sweep_on_startup(&mut self) {
@@ -729,8 +757,30 @@ impl Orchestrator {
                     }
                 }
             }
+            DashboardCommand::RetryNow { reply } if !reply.is_closed() => {
+                let count = self.expedite_failed_retries();
+                let _ = reply.send(count);
+            }
             _ => {}
         }
+    }
+
+    fn expedite_failed_retries(&mut self) -> usize {
+        let now = Instant::now();
+        let utc_now = Utc::now();
+        let mut count = 0;
+        for retry in self.retries.values_mut() {
+            if retry.error.is_some() && !retry.expedited {
+                retry.expedited = true;
+                retry.due = now;
+                retry.due_at = utc_now;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.publish();
+        }
+        count
     }
 
     fn manual_candidate(&self, identifier: &str) -> Result<QueueIssue, DispatchError> {
@@ -902,12 +952,14 @@ impl Orchestrator {
             .filter_map(|id| self.retries.remove(&id))
             .collect();
         due.sort_by(|left, right| {
-            dispatch_order(
-                found.get(&left.issue.id).unwrap_or(&left.issue),
-                found.get(&right.issue.id).unwrap_or(&right.issue),
-            )
+            right.expedited.cmp(&left.expedited).then_with(|| {
+                dispatch_order(
+                    found.get(&left.issue.id).unwrap_or(&left.issue),
+                    found.get(&right.issue.id).unwrap_or(&right.issue),
+                )
+            })
         });
-        for retry in due {
+        for mut retry in due {
             let Some(issue) = found.remove(&retry.issue.id) else {
                 self.release(&retry.issue, "Issue is no longer visible");
                 continue;
@@ -924,6 +976,12 @@ impl Orchestrator {
                 && !self.is_claimed(&issue)
             {
                 self.dispatch(issue, Some(retry.attempt));
+            } else if retry.expedited && !self.is_claimed(&issue) {
+                // A free slot can wake this retry immediately. Recheck its tracker
+                // state periodically if its current state stays at capacity.
+                retry.due = Instant::now() + Duration::from_millis(self.config.polling.interval_ms);
+                retry.issue = issue;
+                self.retries.insert(retry.issue.id.clone(), retry);
             } else {
                 self.retry(
                     issue,
@@ -1173,6 +1231,7 @@ impl Orchestrator {
                 workspace_config,
                 attempt,
                 error,
+                expedited: false,
             },
         );
     }
@@ -1849,6 +1908,7 @@ impl Retry {
             "issue_title": self.issue.title, "issue_url": self.issue.url, "state": self.issue.state,
             "repository": self.issue.repository,
             "attempt": self.attempt, "due_at": self.due_at, "error": self.error,
+            "expedited": self.expedited,
         })
     }
 }

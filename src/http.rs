@@ -97,6 +97,7 @@ pub async fn bind(
         .route("/session-failures/{id}", get(session_failure))
         .route("/{identifier}", get(issue_view))
         .route("/refresh", post(refresh_now))
+        .route("/retries/now", post(retry_now))
         .route("/dispatch/pause", put(set_dispatch_pause))
         .route("/dispatch/{identifier}", post(dispatch_issue))
         .route(
@@ -306,6 +307,23 @@ async fn refresh_now(State(app): State<AppState>) -> Response {
         })),
     )
         .into_response()
+}
+
+async fn retry_now(State(app): State<AppState>) -> Response {
+    let (reply, result) = oneshot::channel();
+    if app
+        .dashboard_commands
+        .try_send(DashboardCommand::RetryNow { reply })
+        .is_ok()
+        && let Ok(Ok(count)) = tokio::time::timeout(Duration::from_secs(8), result).await
+    {
+        return Json(json!({ "count": count })).into_response();
+    }
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "retry_unavailable",
+        "Could not confirm retries. Refresh the queue and try again.",
+    )
 }
 
 #[derive(Deserialize)]

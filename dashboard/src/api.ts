@@ -61,6 +61,7 @@ export interface RetryingIssue extends IssueSummary {
   attempt: number
   due_at: string
   error?: string | null
+  expedited?: boolean
 }
 
 export interface ActivityEvent {
