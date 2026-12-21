@@ -1,21 +1,15 @@
-import {
-  Activity, AlertTriangle, ChevronDown, CircleDot,
-  ExternalLink, GitBranch, Layers3, Radio,
-} from "lucide-react"
+import { AlertTriangle, ChevronDown, CircleDot, ExternalLink } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
 import type { ReactNode } from "react"
-import type { ActivityEvent, Snapshot } from "@/api"
+import type { ActivityEvent } from "@/api"
 import { duration, eventLabel, number, time } from "@/format"
 import { Alert, AlertDescription } from "./ui/alert"
 import { Badge } from "./ui/badge"
 import { Button } from "./ui/button"
-import { Card, CardContent, CardHeader } from "./ui/card"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui/collapsible"
 import { Empty as EmptyRoot, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "./ui/empty"
 import { Item, ItemContent, ItemDescription, ItemMedia, ItemTitle } from "./ui/item"
 import { Progress } from "./ui/progress"
-import { ScrollArea } from "./ui/scroll-area"
-import { Separator } from "./ui/separator"
 
 export function Brand({ onNavigate }: { onNavigate?: () => void }) {
   return (
@@ -45,74 +39,6 @@ export function StatusBadge({ tone, children }: {
   children: ReactNode
 }) {
   return <Badge variant="outline" className={`status-badge status-${tone}`}><span aria-hidden="true" />{children}</Badge>
-}
-
-export function OperationsSide({ snapshot }: { snapshot: Snapshot | null }) {
-  const health = snapshot?.health
-  const tracker = health?.tracker === "linear" ? "Linear" : health?.tracker
-  const trackerStatus = health?.status === "healthy" ? "Operational" : health?.status === "degraded" ? "Degraded" : "Waiting for sync"
-  const trackerTone = health?.status === "healthy" ? "success" : health?.status === "degraded" ? "warning" : "muted"
-  const limit = snapshot?.limits?.max_concurrent_agents
-  const running = snapshot?.counts.running
-  const available = limit != null && running != null ? Math.max(0, limit - running) : null
-  const routes = Object.entries(snapshot?.repository_routes ?? {})
-  const repositoryCount = new Set(routes.map(([, repository]) => repository)).size
-
-  return (
-    <Card className="panel operations-panel" role="region" aria-labelledby="operations-title">
-      <CardHeader className="panel-heading">
-        <h2 id="operations-title">Service status</h2>
-        <StatusBadge tone={trackerTone}>{trackerStatus}</StatusBadge>
-      </CardHeader>
-      <CardContent className="operations-content">
-        <div className="operations-section">
-          <div className="operations-label"><Layers3 size={16} aria-hidden="true" /><h3>Agent capacity</h3></div>
-          <p className="capacity-count"><strong>{number(running)}</strong> of {number(limit)} in use</p>
-          {limit != null && limit > 0 && running != null && (
-            <UtilizationBar label="Agent capacity in use" used={running} limit={limit} />
-          )}
-          {available != null && <p className="operations-caption">{number(available)} available</p>}
-        </div>
-        <Separator />
-        <div className="operations-section">
-          <div className="operations-label"><Radio size={16} aria-hidden="true" /><h3>{tracker || "Issue tracker"}</h3></div>
-          <dl className="tracker-details">
-            <div><dt>Last sync</dt><dd>{time(health?.last_poll_at)}</dd></div>
-            <div><dt>Poll interval</dt><dd>{duration(health?.poll_interval_ms == null ? null : health.poll_interval_ms / 1000)}</dd></div>
-            {health?.tracker_scope && <div><dt>Scope</dt><dd>{health.tracker_scope === "workspace" ? "Entire workspace" : "Single project"}</dd></div>}
-          </dl>
-          {health?.last_error && (
-            <Alert className="tracker-notice">
-              <AlertTriangle aria-hidden="true" />
-              <AlertDescription>{health.last_error}</AlertDescription>
-            </Alert>
-          )}
-        </div>
-        {routes.length > 0 && <>
-          <Separator />
-          <Collapsible className="operations-section">
-            <CollapsibleTrigger asChild>
-              <Button type="button" variant="ghost" className="group w-full justify-start px-0">
-                <GitBranch aria-hidden="true" />
-                {number(repositoryCount)} {repositoryCount === 1 ? "repository" : "repositories"}
-                <ChevronDown className="ml-auto group-data-[state=open]:rotate-180" aria-hidden="true" />
-              </Button>
-            </CollapsibleTrigger>
-            <CollapsibleContent>
-              <dl className="mt-2 grid gap-2 break-all text-xs">
-                {routes.map(([label, repository]) => (
-                  <div key={label}>
-                    <dt className="text-muted-foreground">{label}</dt>
-                    <dd className="font-medium">{repository}</dd>
-                  </div>
-                ))}
-              </dl>
-            </CollapsibleContent>
-          </Collapsible>
-        </>}
-      </CardContent>
-    </Card>
-  )
 }
 
 export function Empty({ icon: Icon, title, detail }: { icon: LucideIcon; title: string; detail: string }) {
@@ -153,22 +79,6 @@ export function ActivityList({ events, onSelect }: { events: ActivityEvent[]; on
         </Item>
       ))}
     </ol>
-  )
-}
-
-export function ActivityPanel({ snapshot, onSelect }: { snapshot: Snapshot | null; onSelect: SelectIssue }) {
-  const events = snapshot?.recent_events
-  return (
-    <Card role="region" className="panel activity-panel" aria-labelledby="activity-title">
-      <header className="panel-heading"><span className="metric-icon"><Activity size={18} /></span><h2 id="activity-title">Recent activity</h2></header>
-      {events?.length ? (
-        <ScrollArea className="activity-scroll" viewportProps={{ tabIndex: 0, role: "region", "aria-label": "Recent activity events" }}>
-          <ActivityList events={events} onSelect={onSelect} />
-        </ScrollArea>
-      ) : (
-        <Empty icon={Activity} title="No recent events" detail="Agent updates appear here as they arrive." />
-      )}
-    </Card>
   )
 }
 

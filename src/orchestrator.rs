@@ -51,6 +51,25 @@ pub struct RepositoryUpdate {
     pub reply: oneshot::Sender<Result<Value, RepositoryUpdateError>>,
 }
 
+pub enum DashboardCommand {
+    Repositories(RepositoryUpdate),
+    Pause {
+        paused: bool,
+        reply: oneshot::Sender<()>,
+    },
+    Dispatch {
+        identifier: String,
+        reply: DispatchReply,
+    },
+}
+
+type DispatchReply = oneshot::Sender<Result<(), DispatchError>>;
+
+pub enum DispatchError {
+    Conflict(&'static str),
+    TrackerUnavailable,
+}
+
 pub enum RepositoryUpdateError {
     Conflict,
     Storage,
@@ -123,7 +142,7 @@ struct KnownIssue {
     events: VecDeque<Activity>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct QueueIssue {
     issue_id: String,
     issue_identifier: String,
@@ -160,6 +179,7 @@ struct QueueView<'a> {
     captured_at: DateTime<Utc>,
     stale: bool,
     count: usize,
+    urgent_count: usize,
     repository_blocked: usize,
     issues: Vec<&'a QueueIssue>,
 }
@@ -288,10 +308,16 @@ impl DashboardHistory {
 
 enum TrackerJob {
     Startup(u64, Result<()>),
-    Reconcile(u64, Vec<String>, Result<Vec<Issue>, TrackerError>),
+    Reconcile(u64, bool, Vec<String>, Result<Vec<Issue>, TrackerError>),
     Candidates(u64, Result<Vec<Issue>, TrackerError>),
     DispatchRefresh(u64, Vec<String>, Result<Vec<Issue>, TrackerError>),
     Retries(u64, Vec<String>, Result<Vec<Issue>, TrackerError>),
+    ManualDispatch(
+        u64,
+        QueueIssue,
+        DispatchReply,
+        Result<Vec<Issue>, TrackerError>,
+    ),
 }
 
 pub struct Orchestrator {
@@ -318,16 +344,17 @@ pub struct Orchestrator {
     monitor_signal: Arc<Notify>,
     snapshots: watch::Sender<Arc<Snapshot>>,
     refresh: Arc<Refresh>,
-    repository_updates: mpsc::Receiver<RepositoryUpdate>,
+    dashboard_commands: mpsc::Receiver<DashboardCommand>,
     next_poll: Instant,
     last_poll_at: Option<DateTime<Utc>>,
     poll_error: Option<String>,
     reload_error: Option<String>,
     ledger_error: Option<String>,
-    ledger: Ledger,
+    ledger: Arc<Ledger>,
     totals: UsageTotals,
     ledger_dirty: bool,
     rate_limits: Option<(DateTime<Utc>, Value)>,
+    dispatch_paused: bool,
     shutting_down: bool,
 }
 
@@ -338,7 +365,7 @@ impl Orchestrator {
         source: String,
         snapshots: watch::Sender<Arc<Snapshot>>,
         refresh: Arc<Refresh>,
-        repository_updates: mpsc::Receiver<RepositoryUpdate>,
+        dashboard_commands: mpsc::Receiver<DashboardCommand>,
         remote: Option<Arc<RemoteWorker>>,
     ) -> Result<Self> {
         let (ledger, totals) = Ledger::open(&config.workspace.root)?;
@@ -372,18 +399,23 @@ impl Orchestrator {
             monitor_signal: Arc::default(),
             snapshots,
             refresh,
-            repository_updates,
+            dashboard_commands,
             next_poll: Instant::now(),
             last_poll_at: None,
             poll_error: None,
             reload_error: None,
             ledger_error: None,
-            ledger,
+            ledger: Arc::new(ledger),
             totals,
             ledger_dirty: false,
             rate_limits: None,
+            dispatch_paused: false,
             shutting_down: false,
         })
+    }
+
+    pub fn ledger(&self) -> Arc<Ledger> {
+        self.ledger.clone()
     }
 
     pub async fn run(mut self, shutdown: CancellationToken) -> Result<()> {
@@ -403,12 +435,7 @@ impl Orchestrator {
                 Some(done) = self.workers.join_next_with_id() => self.worker_done(done),
                 Some(result) = self.tracker_jobs.join_next() => self.tracker_done(result),
                 Some(result) = self.cleanup_jobs.join_next_with_id() => self.cleanup_done(result),
-                Some(update) = self.repository_updates.recv() => {
-                    if !update.reply.is_closed() {
-                        let result = self.save_repository_routes(&update.version, update.routes);
-                        let _ = update.reply.send(result);
-                    }
-                }
+                Some(command) = self.dashboard_commands.recv() => self.handle_dashboard_command(command),
                 _ = reload.tick() => self.reload(),
                 _ = checkpoint.tick() => self.checkpoint(),
                 _ = self.refresh.changed.notified() => {},
@@ -456,7 +483,8 @@ impl Orchestrator {
         if !self.tracker_jobs.is_empty() {
             return;
         }
-        if self.refresh.pending.swap(false, AtomicOrdering::AcqRel) {
+        let refresh_requested = self.refresh.pending.swap(false, AtomicOrdering::AcqRel);
+        if refresh_requested {
             self.next_poll = Instant::now();
         }
         let now = Instant::now();
@@ -471,8 +499,11 @@ impl Orchestrator {
                 .collect();
             self.tracker_jobs.spawn(async move {
                 let result = tracker.fetch_issues_by_ids(&ids).await;
-                TrackerJob::Reconcile(revision, ids, result)
+                TrackerJob::Reconcile(revision, refresh_requested, ids, result)
             });
+            return;
+        }
+        if self.dispatch_paused {
             return;
         }
         let ids: Vec<_> = self
@@ -542,7 +573,9 @@ impl Orchestrator {
                 }
                 self.next_poll = Instant::now();
             }
-            TrackerJob::Reconcile(revision, ids, result) if revision == self.revision => {
+            TrackerJob::Reconcile(revision, refresh_requested, ids, result)
+                if revision == self.revision =>
+            {
                 self.poll_error = None;
                 match result {
                     Ok(issues) => self.reconcile(ids, issues),
@@ -562,7 +595,7 @@ impl Orchestrator {
                     return;
                 }
                 if self.reload_error.is_some()
-                    || (!self.has_global_capacity() && self.queue_recent())
+                    || (!refresh_requested && !self.has_global_capacity() && self.queue_recent())
                 {
                     self.finish_poll();
                     return;
@@ -629,10 +662,128 @@ impl Orchestrator {
                 self.finish_poll();
             }
             TrackerJob::Retries(revision, ids, result) if revision == self.revision => {
-                self.process_retries(ids, result);
+                if !self.dispatch_paused {
+                    self.process_retries(ids, result);
+                }
+            }
+            TrackerJob::ManualDispatch(revision, candidate, reply, result) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.finish_manual_dispatch(revision, candidate, result));
+                }
             }
             _ => {}
         }
+    }
+
+    fn handle_dashboard_command(&mut self, command: DashboardCommand) {
+        match command {
+            DashboardCommand::Repositories(update) if !update.reply.is_closed() => {
+                let result = self.save_repository_routes(&update.version, update.routes);
+                let _ = update.reply.send(result);
+            }
+            DashboardCommand::Pause { paused, reply } if !reply.is_closed() => {
+                if self.dispatch_paused != paused {
+                    self.dispatch_paused = paused;
+                    if !paused {
+                        self.refresh.queue();
+                    }
+                    self.publish();
+                }
+                let _ = reply.send(());
+            }
+            DashboardCommand::Dispatch { identifier, reply } if !reply.is_closed() => {
+                match self.manual_candidate(&identifier) {
+                    Ok(candidate) => {
+                        let tracker = self.tracker.clone();
+                        let revision = self.revision;
+                        self.tracker_jobs.spawn(async move {
+                            let result = tracker
+                                .fetch_issues_by_ids(std::slice::from_ref(&candidate.issue_id))
+                                .await;
+                            TrackerJob::ManualDispatch(revision, candidate, reply, result)
+                        });
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn manual_candidate(&self, identifier: &str) -> Result<QueueIssue, DispatchError> {
+        if self.dispatch_paused {
+            return Err(DispatchError::Conflict(
+                "Dispatch is paused. Resume it first.",
+            ));
+        }
+        if !self.has_global_capacity() {
+            return Err(DispatchError::Conflict(
+                "No agent slots are available. Check capacity and token limits.",
+            ));
+        }
+        if self.tracker_jobs.len() >= 2 {
+            return Err(DispatchError::TrackerUnavailable);
+        }
+        let issue = self
+            .queue_view()
+            .filter(|queue| !queue.stale)
+            .and_then(|queue| {
+                queue
+                    .issues
+                    .into_iter()
+                    .find(|issue| issue.issue_identifier == identifier)
+            })
+            .ok_or(DispatchError::Conflict(
+                "This issue is no longer in the current dispatch queue. Refresh and try again.",
+            ))?;
+        if !self.has_state_capacity(&issue.state) {
+            return Err(DispatchError::Conflict(
+                "No agent slots are available for this issue’s Linear state.",
+            ));
+        }
+        Ok(issue.clone())
+    }
+
+    fn finish_manual_dispatch(
+        &mut self,
+        revision: u64,
+        candidate: QueueIssue,
+        result: Result<Vec<Issue>, TrackerError>,
+    ) -> Result<(), DispatchError> {
+        self.reload();
+        if revision != self.revision {
+            return Err(DispatchError::Conflict(
+                "Dispatch settings changed. Refresh and try again.",
+            ));
+        }
+        if self.running.contains_key(&candidate.issue_id) {
+            return Ok(());
+        }
+        let issue = result
+            .map_err(|_| DispatchError::TrackerUnavailable)?
+            .into_iter()
+            .find(|issue| issue.id == candidate.issue_id)
+            .filter(|issue| {
+                is_runnable(&self.config, issue) && issue.repository == candidate.repository
+            })
+            .ok_or(DispatchError::Conflict(
+                "This issue’s eligibility or repository changed. Refresh and try again.",
+            ))?;
+        if self.is_claimed(&issue) {
+            return Err(DispatchError::Conflict(
+                "This issue is already scheduled or being cleaned up.",
+            ));
+        }
+        if !self.has_global_capacity() || !self.has_state_capacity(&issue.state) {
+            return Err(DispatchError::Conflict(
+                "Dispatch is paused or no agent slots are available for this issue.",
+            ));
+        }
+        self.dispatch(issue, None);
+        self.publish();
+        Ok(())
     }
 
     fn queue_recent(&self) -> bool {
@@ -1126,7 +1277,8 @@ impl Orchestrator {
     }
 
     fn has_global_capacity(&self) -> bool {
-        self.running.len() < self.config.agent.max_concurrent_agents
+        !self.dispatch_paused
+            && self.running.len() < self.config.agent.max_concurrent_agents
             && self.budget_error().is_none()
             && self.reload_error.is_none()
     }
@@ -1420,6 +1572,10 @@ impl Orchestrator {
                 || self.reload_error.is_some()
                 || queue.captured.elapsed() > stale_after,
             count: eligible.clone().count(),
+            urgent_count: eligible
+                .clone()
+                .filter(|issue| issue.priority == Some(1))
+                .count(),
             repository_blocked: queue.repository_blocked,
             issues: eligible.take(QUEUE_DISPLAY_LIMIT).collect(),
         })
@@ -1452,6 +1608,7 @@ impl Orchestrator {
         let state = json!({
             "generated_at": now,
             "counts": { "running": running.len(), "retrying": retrying.len() },
+            "dispatch_paused": self.dispatch_paused,
             "running": running.iter().map(|entry| entry.view()).collect::<Vec<_>>(),
             "retrying": retrying.iter().map(|entry| entry.view()).collect::<Vec<_>>(),
             "codex_totals": {

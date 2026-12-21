@@ -59,6 +59,7 @@ export interface DispatchQueueSnapshot {
   captured_at: string
   stale: boolean
   count: number
+  urgent_count?: number
   repository_blocked?: number
   issues: (IssueSummary & { state: string; priority?: number | null })[]
 }
@@ -85,6 +86,7 @@ export interface RepositoryConfiguration {
 export interface Snapshot {
   generated_at: string
   counts: { running: number; retrying: number }
+  dispatch_paused?: boolean
   dispatch_queue?: DispatchQueueSnapshot | null
   run_flow?: RunFlow
   running: RunningIssue[]

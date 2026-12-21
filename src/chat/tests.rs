@@ -72,6 +72,7 @@ impl Fixture {
 
     async fn ask(&self, operator: Operator, question: &str) -> ChatReply {
         let request = ChatRequest {
+            attachments: Vec::new(),
             messages: vec![Message {
                 role: Role::User,
                 content: question.into(),

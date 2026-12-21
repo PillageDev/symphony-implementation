@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use chrono::{NaiveDate, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::config::{MAX_REPOSITORY_SETTINGS_BYTES, RepositoryRoutes, validate_repository_routes};
 
@@ -123,7 +123,42 @@ impl Ledger {
         self.write_json("repositories", routes)
     }
 
+    pub(crate) fn load_thread_history<T: DeserializeOwned>(
+        &self,
+        limit: usize,
+    ) -> Result<Option<T>> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.root.join("chat-threads.json"))
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.is_file() && metadata.len() <= limit as u64,
+            "Invalid chat history file"
+        );
+        serde_json::from_reader(file.take(limit as u64))
+            .map(Some)
+            .context("Could not read chat history")
+    }
+
+    pub(crate) fn save_thread_history(&self, data: &[u8]) -> Result<()> {
+        self.write_atomic("chat-threads", |file| {
+            file.write_all(data).map_err(Into::into)
+        })
+    }
+
     fn write_json(&self, name: &str, value: &impl Serialize) -> Result<()> {
+        self.write_atomic(name, |file| {
+            serde_json::to_writer(file, value).map_err(Into::into)
+        })
+    }
+
+    fn write_atomic(&self, name: &str, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
         let pending = self.root.join(format!("{name}.pending"));
         let mut file = OpenOptions::new()
             .write(true)
@@ -132,7 +167,7 @@ impl Ledger {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&pending)?;
-        serde_json::to_writer(&mut file, value)?;
+        write(&mut file)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
         fs::rename(pending, self.root.join(format!("{name}.json")))?;

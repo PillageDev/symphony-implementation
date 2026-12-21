@@ -1,15 +1,16 @@
-import { ChevronRight, GitBranch, ListOrdered } from "lucide-react"
+import { GitBranch, ListOrdered } from "lucide-react"
 import { useState } from "react"
 
 import type { Snapshot } from "@/api"
-import { number, retryDelay, time } from "@/format"
-import { Empty, StatusBadge, UtilizationBar, type SelectIssue } from "./operations"
+import { number, retryDelay } from "@/format"
+import { Empty, UtilizationBar, type SelectIssue } from "./operations"
 import { Alert, AlertDescription } from "./ui/alert"
 import { Button } from "./ui/button"
 import { Skeleton } from "./ui/skeleton"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./ui/table"
 
-const priorities: Record<number, string> = { 1: "Urgent", 2: "High", 3: "Normal", 4: "Low" }
+const priorities: Record<number, string> = { 1: "Urgent", 2: "High", 3: "Medium", 4: "Low" }
+type QueueFilter = { kind: "all" | "urgent" } | { kind: "repository"; repository: string }
 
 export function QueueSummary({ snapshot, reachable, now }: {
   snapshot: Snapshot | null
@@ -20,63 +21,80 @@ export function QueueSummary({ snapshot, reachable, now }: {
   const running = snapshot?.counts.running
   const capacity = snapshot?.limits?.max_concurrent_agents
   const nextRetry = snapshot?.retrying[0]
-  const flow = snapshot?.run_flow
+  const retrying = snapshot?.counts.retrying
+  const paused = snapshot?.dispatch_paused
+  const stale = queue?.stale || !reachable
   return (
     <dl className="queue-summary" aria-label="Dispatch summary">
       <div className="panel queue-metric">
         <dt>Active slots</dt>
-        <dd><strong>{number(running)}</strong>{capacity != null && <span> / {number(capacity)}</span>}</dd>
-        {running != null && capacity != null
-          ? <dd><UtilizationBar label="Active slots" used={running} limit={capacity} /></dd>
-          : <dd className="metric-caption">Awaiting scheduler data</dd>}
+        <dd><strong>{number(running)}</strong>{capacity != null && <span>/ {number(capacity)}</span>}</dd>
+        <dd>{running != null && capacity != null
+          ? <UtilizationBar label="Active slots" used={running} limit={capacity} />
+          : <span className="metric-caption">Awaiting scheduler data</span>}</dd>
       </div>
       <div className="panel queue-metric">
         <dt>Up next</dt>
-        <dd><strong>{number(queue?.count)}</strong><span> eligible issues</span></dd>
-        <dd className="metric-caption">{queue ? queue.stale || !reachable ? "Last known queue" : "Ranked by priority and age" : "Awaiting tracker sync"}</dd>
+        <dd><strong>{number(queue?.count)}</strong><span>eligible issues</span></dd>
+        <dd className="metric-caption">{!queue ? "Awaiting tracker sync" : stale ? "Last known queue"
+          : queue.urgent_count != null ? `${number(queue.urgent_count)} urgent · ${number(queue.count - queue.urgent_count)} standard`
+          : "Ranked by priority and age"}</dd>
       </div>
       <div className="panel queue-metric">
         <dt>Retry queue</dt>
-        <dd><strong>{number(snapshot?.counts.retrying)}</strong>{nextRetry && <span className="next-retry">{retryDelay(nextRetry.due_at, now)}</span>}</dd>
-        <dd className="metric-caption">{flow ? `${number(flow.started)} started · ${number(flow.ended)} ended · ${flow.window_seconds >= 3600 ? "past hour" : "since startup"}` : "Runs waiting to resume"}</dd>
+        <dd><strong>{number(retrying)}</strong>
+          {nextRetry && !paused && <span className="next-retry">{retryDelay(nextRetry.due_at, now).replace(/^In /, "next in ")}</span>}
+        </dd>
+        <dd className="metric-caption">{paused ? "Dispatch paused" : nextRetry
+          ? nextRetry.error ? "Auto-resuming on backoff" : "Waiting to continue"
+          : retrying === 0 ? "No retries scheduled" : "Awaiting scheduler data"}</dd>
       </div>
     </dl>
   )
 }
 
-export function DispatchQueue({ snapshot, loading, reachable, onSelect }: {
+export function DispatchQueue({ snapshot, loading, reachable, pending, onSelect, onDispatch }: {
   snapshot: Snapshot | null
   loading: boolean
   reachable: boolean
+  pending: boolean
   onSelect: SelectIssue
+  onDispatch: (identifier: string) => void
 }) {
-  const [repository, setRepository] = useState("")
-  const [urgentOnly, setUrgentOnly] = useState(false)
+  const [filter, setFilter] = useState<QueueFilter>({ kind: "all" })
   const queue = snapshot?.dispatch_queue
   const stale = Boolean(queue && (queue.stale || !reachable))
   const blocked = queue?.repository_blocked ?? 0
-  const repositories = [...new Set([
-    ...Object.values(snapshot?.repository_routes ?? {}),
-    ...(queue?.issues.flatMap((issue) => issue.repository ? [issue.repository] : []) ?? []),
-  ])].sort()
-  const selection = repositories.includes(repository) ? repository : ""
-  const visible = queue?.issues.filter((issue) => (!urgentOnly || issue.priority === 1)
-    && (!selection || issue.repository === selection)) ?? []
+  const repositories = new Map<string, string>()
+  for (const [label, repository] of Object.entries(snapshot?.repository_routes ?? {})) {
+    if (!repositories.has(repository)) repositories.set(repository, label)
+  }
+  for (const issue of queue?.issues ?? []) {
+    if (issue.repository && !repositories.has(issue.repository)) {
+      repositories.set(issue.repository, issue.repository.split("/").at(-1) ?? issue.repository)
+    }
+  }
+  const active = filter.kind === "repository" && !repositories.has(filter.repository) ? { kind: "all" } as const : filter
+  const visible = queue?.issues.filter((issue) => {
+    if (active.kind === "urgent") return issue.priority === 1
+    if (active.kind === "repository") return issue.repository === active.repository
+    return true
+  }) ?? []
+  const full = Boolean(snapshot?.limits && snapshot.counts.running >= snapshot.limits.max_concurrent_agents)
+  const disabledReason = !reachable || stale ? "Refresh the queue first" : snapshot?.dispatch_paused
+    ? "Dispatch is paused" : full ? "All agent slots are in use" : undefined
 
   return (
     <section className="panel dispatch-board" aria-labelledby="dispatch-title">
       <header className="panel-heading dispatch-board-header">
         <h2 id="dispatch-title">Up next</h2>
-        <div className="queue-filters">
-          <div className="segmented" aria-label="Priority filter" role="group">
-            <button type="button" aria-pressed={!urgentOnly} onClick={() => setUrgentOnly(false)}>All</button>
-            <button type="button" aria-pressed={urgentOnly} onClick={() => setUrgentOnly(true)}>Urgent</button>
-          </div>
-          {repositories.length > 0 && <select className="dashboard-select" aria-label="Filter by repository" value={selection}
-            onChange={(event) => setRepository(event.target.value)}>
-            <option value="">All repositories</option>
-            {repositories.map((name) => <option key={name} value={name}>{name}</option>)}
-          </select>}
+        <div className="segmented queue-filters" aria-label="Queue filters" role="group">
+          <button type="button" aria-pressed={active.kind === "all"} onClick={() => setFilter({ kind: "all" })}>All</button>
+          <button type="button" aria-pressed={active.kind === "urgent"} onClick={() => setFilter({ kind: "urgent" })}>Urgent</button>
+          {[...repositories].map(([repository, label]) =>
+            <button key={repository} type="button" title={repository}
+              aria-pressed={active.kind === "repository" && active.repository === repository}
+              onClick={() => setFilter({ kind: "repository", repository })}>{label}</button>)}
         </div>
       </header>
       {blocked > 0 && (
@@ -99,18 +117,18 @@ export function DispatchQueue({ snapshot, loading, reachable, onSelect }: {
               return (
                 <TableRow key={issue.issue_id}>
                   <TableCell className="queue-issue">
-                    <span className="mono text-muted-foreground">{issue.issue_identifier}</span>
-                    <span>{issue.issue_title}</span>
+                    <button type="button" aria-haspopup="dialog" aria-label={`View ${issue.issue_identifier}`}
+                      onClick={(event) => onSelect(issue.issue_identifier, event.currentTarget, issue.issue_title, issue.issue_url)}>
+                      <span className="mono">{issue.issue_identifier}</span><span>{issue.issue_title}</span>
+                    </button>
                     {issue.repository && <small className="mono queue-repository-inline">{issue.repository}</small>}
                   </TableCell>
                   <TableCell className="mono text-muted-foreground queue-repository-column">{issue.repository ?? "—"}</TableCell>
                   <TableCell>{priority ? <span className="queue-priority" data-priority={priority.toLowerCase()}>{priority}</span> : "—"}</TableCell>
                   <TableCell className="text-right">
-                    <Button type="button" variant="secondary" size="sm" aria-haspopup="dialog"
-                      aria-label={`View ${issue.issue_identifier}`}
-                      onClick={(event) => onSelect(issue.issue_identifier, event.currentTarget, issue.issue_title, issue.issue_url)}>
-                      View <ChevronRight aria-hidden="true" />
-                    </Button>
+                    <Button type="button" variant="secondary" size="sm" aria-label={`Dispatch ${issue.issue_identifier}`}
+                      title={disabledReason} disabled={pending || Boolean(disabledReason)}
+                      onClick={() => onDispatch(issue.issue_identifier)}>Dispatch</Button>
                   </TableCell>
                 </TableRow>
               )
@@ -119,11 +137,8 @@ export function DispatchQueue({ snapshot, loading, reachable, onSelect }: {
         </Table>
       ) : <Empty icon={ListOrdered} title={!queue ? "Queue unavailable" : queue.issues.length ? "No matching issues" : "No issues ready to dispatch"}
         detail={!queue ? "The queue appears after the next tracker sync." : queue.issues.length ? "Change the current filters to see more issues." : "Eligible Linear issues will appear here."} />}
-      {queue && <footer className="queue-footnote">
-        <span>{number(visible.length)} shown · {number(queue.count)} eligible</span>
-        <StatusBadge tone={stale ? "warning" : "muted"}>
-          {stale ? "Last known queue" : <time dateTime={queue.captured_at}>Synced {time(queue.captured_at)}</time>}
-        </StatusBadge>
+      {queue && queue.count > queue.issues.length && <footer className="queue-footnote">
+        Showing matches from the first {number(queue.issues.length)} of {number(queue.count)} eligible issues
       </footer>}
     </section>
   )

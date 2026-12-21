@@ -72,14 +72,14 @@ async fn run() -> Result<()> {
     let remote_worker = remote::RemoteWorker::from_env()?.map(Arc::new);
     let (publisher, subscriber) = watch::channel(Arc::new(Snapshot::default()));
     let refresh = Arc::new(Refresh::default());
-    let (repository_updates, repository_commands) = tokio::sync::mpsc::channel(4);
+    let (dashboard_updates, dashboard_commands) = tokio::sync::mpsc::channel(4);
     let service = Orchestrator::new(
         config.clone(),
         workflow.clone(),
         source,
         publisher,
         refresh.clone(),
-        repository_commands,
+        dashboard_commands,
         remote_worker,
     )?;
     let shutdown = CancellationToken::new();
@@ -99,8 +99,9 @@ async fn run() -> Result<()> {
             port,
             subscriber,
             refresh,
-            repository_updates,
+            dashboard_updates,
             Arc::new(chat::Chat::new(&config)?),
+            Arc::new(chat::history::ThreadHistory::new(service.ledger())),
         )
         .await?;
         tracing::info!(address = %listener.local_addr()?, "HTTP dashboard listening");

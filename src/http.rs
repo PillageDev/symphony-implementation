@@ -28,9 +28,14 @@ use tokio::{
 };
 
 use crate::{
-    chat::{Chat, ChatError, ChatRequest, Decision, MAX_CHAT_BODY, Operator},
+    chat::{
+        Chat, ChatError, ChatRequest, Decision, MAX_CHAT_BODY, Operator,
+        history::{HistoryError, MAX_THREAD_BODY, ThreadHistory, ThreadUpdate},
+    },
     config::{MAX_REPOSITORY_SETTINGS_BYTES, validate_repository_routes},
-    orchestrator::{Refresh, RepositoryUpdate, RepositoryUpdateError, Snapshot},
+    orchestrator::{
+        DashboardCommand, DispatchError, Refresh, RepositoryUpdate, RepositoryUpdateError, Snapshot,
+    },
     process::random_id,
 };
 
@@ -42,10 +47,11 @@ const MAX_SESSIONS: usize = 128;
 struct AppState {
     snapshots: watch::Receiver<Arc<Snapshot>>,
     refresh: Arc<Refresh>,
-    repository_updates: mpsc::Sender<RepositoryUpdate>,
+    dashboard_commands: mpsc::Sender<DashboardCommand>,
     assets: PathBuf,
     auth: Arc<Auth>,
     chat: Arc<Chat>,
+    thread_history: Arc<ThreadHistory>,
 }
 
 struct Auth {
@@ -58,8 +64,9 @@ pub async fn bind(
     port: u16,
     snapshots: watch::Receiver<Arc<Snapshot>>,
     refresh: Arc<Refresh>,
-    repository_updates: mpsc::Sender<RepositoryUpdate>,
+    dashboard_commands: mpsc::Sender<DashboardCommand>,
     chat: Arc<Chat>,
+    thread_history: Arc<ThreadHistory>,
 ) -> Result<(TcpListener, Router)> {
     let token = env::var("SYMPHONY_DASHBOARD_TOKEN").unwrap_or_default();
     let token = token.trim();
@@ -74,8 +81,9 @@ pub async fn bind(
     let state = AppState {
         snapshots,
         refresh,
-        repository_updates,
+        dashboard_commands,
         chat,
+        thread_history,
         assets: env::var_os("SYMPHONY_DASHBOARD_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("dashboard/dist")),
@@ -88,11 +96,18 @@ pub async fn bind(
         .route("/state", get(state_view))
         .route("/{identifier}", get(issue_view))
         .route("/refresh", post(refresh_now))
+        .route("/dispatch/pause", put(set_dispatch_pause))
+        .route("/dispatch/{identifier}", post(dispatch_issue))
         .route(
             "/chat",
             post(chat_turn).layer(DefaultBodyLimit::max(MAX_CHAT_BODY)),
         )
         .route("/chat/decision", post(chat_decision))
+        .route("/chat/threads", get(list_threads))
+        .route(
+            "/chat/threads/{id}",
+            put(save_thread).layer(DefaultBodyLimit::max(MAX_THREAD_BODY)),
+        )
         .route(
             "/settings/repositories",
             put(update_repositories).layer(DefaultBodyLimit::max(MAX_REPOSITORY_SETTINGS_BYTES)),
@@ -128,6 +143,47 @@ async fn state_view(State(app): State<AppState>) -> Response {
     view["auth_required"] = json!(app.auth.expected.is_some());
     view["chat_available"] = json!(app.chat.available());
     Json(view).into_response()
+}
+
+async fn list_threads(State(app): State<AppState>) -> Response {
+    match tokio::task::spawn_blocking(move || app.thread_history.list()).await {
+        Ok(Ok(threads)) => Json(threads).into_response(),
+        _ => thread_storage_error(),
+    }
+}
+
+async fn save_thread(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    Json(update): Json<ThreadUpdate>,
+) -> Response {
+    match tokio::task::spawn_blocking(move || app.thread_history.save(&id, update)).await {
+        Ok(Ok(revision)) => Json(json!({ "revision": revision })).into_response(),
+        Ok(Err(HistoryError::Invalid)) => api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_thread",
+            "This conversation could not be saved in its current format.",
+        ),
+        Ok(Err(HistoryError::Conflict)) => api_error(
+            StatusCode::CONFLICT,
+            "thread_changed",
+            "This thread was updated in another tab.",
+        ),
+        Ok(Err(HistoryError::Full)) => api_error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "thread_history_full",
+            "The server’s saved conversation history is full.",
+        ),
+        _ => thread_storage_error(),
+    }
+}
+
+fn thread_storage_error() -> Response {
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "thread_storage_unavailable",
+        "Could not access saved threads. Try again.",
+    )
 }
 
 async fn chat_turn(
@@ -207,6 +263,63 @@ async fn refresh_now(State(app): State<AppState>) -> Response {
 }
 
 #[derive(Deserialize)]
+struct DispatchPause {
+    paused: bool,
+}
+
+async fn set_dispatch_pause(
+    State(app): State<AppState>,
+    Json(input): Json<DispatchPause>,
+) -> Response {
+    let (reply, result) = oneshot::channel();
+    if app
+        .dashboard_commands
+        .try_send(DashboardCommand::Pause {
+            paused: input.paused,
+            reply,
+        })
+        .is_ok()
+        && matches!(
+            tokio::time::timeout(Duration::from_secs(8), result).await,
+            Ok(Ok(()))
+        )
+    {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "dispatch_unavailable",
+        "Could not confirm the dispatch state. Refresh and try again.",
+    )
+}
+
+async fn dispatch_issue(
+    State(app): State<AppState>,
+    Path(identifier): Path<String>,
+    Json(()): Json<()>,
+) -> Response {
+    let (reply, result) = oneshot::channel();
+    if app
+        .dashboard_commands
+        .try_send(DashboardCommand::Dispatch { identifier, reply })
+        .is_ok()
+    {
+        match tokio::time::timeout(Duration::from_secs(8), result).await {
+            Ok(Ok(Ok(()))) => return StatusCode::NO_CONTENT.into_response(),
+            Ok(Ok(Err(DispatchError::Conflict(message)))) => {
+                return api_error(StatusCode::CONFLICT, "dispatch_conflict", message);
+            }
+            _ => {}
+        }
+    }
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "dispatch_unavailable",
+        "Could not confirm dispatch. Refresh the queue before trying again.",
+    )
+}
+
+#[derive(Deserialize)]
 struct RepositoryRouteInput {
     label: String,
     repository: String,
@@ -249,12 +362,12 @@ async fn update_repositories(
     };
     let (reply, result) = oneshot::channel();
     if app
-        .repository_updates
-        .try_send(RepositoryUpdate {
+        .dashboard_commands
+        .try_send(DashboardCommand::Repositories(RepositoryUpdate {
             version: request.version,
             routes,
             reply,
-        })
+        }))
         .is_err()
     {
         return api_error(
