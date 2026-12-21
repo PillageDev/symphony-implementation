@@ -10,10 +10,11 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    agent::{Event, EventSink, Session, TokenUsage},
+    agent::{Event, Session, SessionObserver, TokenUsage},
     config::Config,
     delivery::{self, DELIVERY_PROMPT},
     orchestrator::is_runnable,
+    output::Transcript,
     remote::RemoteWorker,
     session_log::{Diagnostics, Phase},
     tracker::{Issue, Tracker},
@@ -39,14 +40,16 @@ pub struct Monitor {
     pub telemetry: Arc<Mutex<Telemetry>>,
     pub signal: Arc<Notify>,
     pub diagnostics: Diagnostics,
+    pub output: Arc<Transcript>,
 }
 
 impl Monitor {
-    pub fn new(signal: Arc<Notify>) -> Self {
+    pub fn new(signal: Arc<Notify>, output: Arc<Transcript>) -> Self {
         Self {
             telemetry: Arc::default(),
             signal,
             diagnostics: Diagnostics::default(),
+            output,
         }
     }
 
@@ -90,8 +93,7 @@ impl Worker {
                 target,
                 &title,
                 &self.cancel,
-                self.event_sink(),
-                self.monitor.diagnostics.clone(),
+                self.observer(),
             )
             .await?;
             self.monitor
@@ -137,8 +139,7 @@ impl Worker {
             &workspace.temp_directory()?,
             title,
             &self.cancel,
-            self.event_sink(),
-            self.monitor.diagnostics.clone(),
+            self.observer(),
         )
         .await?;
         let result = self.run_turns(&mut session, prompt).await;
@@ -146,11 +147,11 @@ impl Worker {
         result
     }
 
-    fn event_sink(&self) -> EventSink {
+    fn observer(&self) -> SessionObserver {
         let monitor = self.monitor.clone();
         let cancellation = self.cancel.clone();
         let token_limit = self.config.agent.max_tokens_per_run;
-        Box::new(move |mut event| {
+        let events = Box::new(move |mut event: Event| {
             monitor.update(|data| {
                 data.last_activity = Some(Instant::now());
                 if event.event == "session_started" {
@@ -170,7 +171,12 @@ impl Worker {
                 }
                 data.events.push_back(event);
             });
-        })
+        });
+        SessionObserver {
+            events,
+            diagnostics: self.monitor.diagnostics.clone(),
+            output: self.monitor.output.clone(),
+        }
     }
 
     async fn run_turns(&mut self, session: &mut Session, prompt: &str) -> Result<RunOutcome> {

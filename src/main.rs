@@ -5,6 +5,7 @@ mod delivery;
 mod http;
 mod ledger;
 mod orchestrator;
+mod output;
 mod process;
 mod remote;
 mod session_log;
