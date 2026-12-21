@@ -254,7 +254,7 @@ export function App() {
         {resource.error && <Notice>{resource.error.message}</Notice>}
         {actionError && <Notice>{actionError}</Notice>}
         {showDispatch && snapshot?.health?.last_error && <Notice>{snapshot.health.last_error}</Notice>}
-        <section className="dashboard-view" hidden={!showRepositories} aria-label="Repository settings">
+        <section className="dashboard-view repositories-view" hidden={!showRepositories} aria-label="Repository settings">
           <RepositorySettingsPanel snapshot={snapshot} connected={connected}
             heading={(action) => <PageHeading title="Repositories">{action}</PageHeading>}
             onReload={() => setRevision((value) => value + 1)}

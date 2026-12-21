@@ -18,7 +18,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM node:24-bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends bash ca-certificates curl git openssh-client python3 make gcc g++ tini \
+    && apt-get install -y --no-install-recommends bash ca-certificates curl gh git openssh-client python3 make gcc g++ tini \
     && rm -rf /var/lib/apt/lists/* \
     && npm install --global --omit=dev --no-audit --no-fund @openai/codex@0.175.0 \
     && npm cache clean --force \

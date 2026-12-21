@@ -40,6 +40,7 @@ pub struct Tracker {
     pub assignee: Option<String>,
     pub active_states: Vec<String>,
     pub terminal_states: Vec<String>,
+    pub done_state: Option<String>,
     pub required_labels: Vec<String>,
     pub secret_env: Vec<String>,
 }
@@ -119,6 +120,19 @@ impl GitHubRepository {
 
     pub fn url(&self) -> String {
         format!("https://github.com/{}.git", self.0)
+    }
+
+    pub fn from_reference(value: &str) -> Option<Self> {
+        let value = value.trim();
+        let slug = value
+            .strip_prefix("https://github.com/")
+            .or_else(|| value.strip_prefix("git@github.com:"))
+            .unwrap_or(value);
+        Self::parse(slug.strip_suffix(".git").unwrap_or(slug))
+    }
+
+    pub fn name(&self) -> &str {
+        &self.0
     }
 
     pub fn directory(&self) -> String {
@@ -242,7 +256,13 @@ struct RawTracker {
     provider: Mapping,
     active_states: Option<Vec<String>>,
     terminal_states: Option<Vec<String>>,
+    #[serde(default = "default_done_state")]
+    done_state: Option<String>,
     required_labels: Vec<String>,
+}
+
+fn default_done_state() -> Option<String> {
+    Some("Done".into())
 }
 
 #[derive(Default, Deserialize)]
@@ -391,6 +411,7 @@ impl Tracker {
             provider,
             active_states,
             terminal_states,
+            done_state,
             required_labels,
         } = raw;
         let key_setting = provider_string(&provider, "api_key")?;
@@ -423,8 +444,23 @@ impl Tracker {
                     .map(String::from)
                     .to_vec()
             }),
+            done_state: done_state
+                .map(|state| state.trim().to_owned())
+                .filter(|state| !state.is_empty()),
             required_labels,
             secret_env,
+        })
+    }
+
+    pub fn completion_state(&self) -> Option<&str> {
+        self.done_state.as_deref().filter(|name| {
+            self.terminal_states
+                .iter()
+                .any(|state| normalize_state(state) == normalize_state(name))
+                && !self
+                    .active_states
+                    .iter()
+                    .any(|state| normalize_state(state) == normalize_state(name))
         })
     }
 

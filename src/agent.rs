@@ -105,6 +105,7 @@ pub struct Session {
     last_turn_id: Option<String>,
     turn_in_flight: bool,
     pending_completion: Option<TurnCompletion>,
+    delivery_turn: Option<String>,
     next_id: u64,
     malformed_frames: u8,
     last_activity_event: Option<Instant>,
@@ -240,6 +241,7 @@ impl Session {
             last_turn_id: None,
             turn_in_flight: false,
             pending_completion: None,
+            delivery_turn: None,
             next_id: 1,
             malformed_frames: 0,
             last_activity_event: None,
@@ -416,6 +418,7 @@ impl Session {
 
     async fn run_turn(&mut self, prompt: &str, cancel: &CancellationToken) -> Result<()> {
         self.pending_completion = None;
+        self.delivery_turn = None;
         let mut params = json!({
             "threadId": self.thread_id,
             "cwd": self.cwd,
@@ -454,6 +457,10 @@ impl Session {
                 return turn_result(completion.status);
             }
         }
+    }
+
+    pub fn delivery_requested(&self) -> bool {
+        self.delivery_turn.is_some() && self.delivery_turn == self.last_turn_id
     }
 
     pub async fn shutdown(mut self) {
@@ -689,6 +696,16 @@ impl Session {
             }
             "item/started" | "item/completed" => {
                 if method == "item/completed"
+                    && params["threadId"].as_str() == Some(self.thread_id.as_str())
+                    && let Some(turn) = params["turnId"].as_str()
+                {
+                    let item = &params["item"];
+                    self.delivery_turn = (item["type"].as_str() == Some("agentMessage")
+                        && matches!(item["phase"].as_str(), None | Some("final_answer"))
+                        && item["text"].as_str().is_some_and(delivery_response))
+                    .then(|| turn.to_owned());
+                }
+                if method == "item/completed"
                     && params.pointer("/item/type").and_then(Value::as_str)
                         == Some("commandExecution")
                     && let Some(code) = params.pointer("/item/exitCode").and_then(Value::as_i64)
@@ -859,6 +876,13 @@ impl Session {
             rate_limits,
         });
     }
+}
+
+fn delivery_response(text: &str) -> bool {
+    let Some((handoff, line)) = text.trim_end().rsplit_once('\n') else {
+        return false;
+    };
+    !handoff.trim().is_empty() && line.trim() == crate::delivery::READY_LINE
 }
 
 impl AppServer {

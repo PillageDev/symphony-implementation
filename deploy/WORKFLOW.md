@@ -6,6 +6,7 @@ tracker:
   required_labels: [symphony]
   active_states: [Todo, In Progress]
   terminal_states: [Done, Closed, Canceled, Cancelled, Duplicate]
+  done_state: Done
 polling:
   interval_ms: 30000
 workspace:

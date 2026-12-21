@@ -10,7 +10,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::config::{Config, GitHubRepository};
+use crate::{
+    config::{Config, GitHubRepository},
+    orchestrator::is_deliverable,
+};
 
 pub mod chat;
 
@@ -24,6 +27,7 @@ query SymphonyIssues($filter: IssueFilter!, $first: Int!, $after: String) {
     nodes {
       id identifier title description priority branchName url createdAt updatedAt archivedAt
       state { name }
+      team { id }
       assignee { id email }
       labels(first: 100) { nodes { name } pageInfo { hasNextPage } }
       inverseRelations(first: 100) {
@@ -36,6 +40,18 @@ query SymphonyIssues($filter: IssueFilter!, $first: Int!, $after: String) {
 }
 "#;
 
+const DONE_STATE: &str = r#"
+query SymphonyDoneState($filter: WorkflowStateFilter!) {
+  workflowStates(first: 2, filter: $filter) { nodes { id name type } }
+}
+"#;
+
+const SET_DONE: &str = r#"
+mutation SymphonySetDone($id: String!, $input: IssueUpdateInput!) {
+  issueUpdate(id: $id, input: $input) { success issue { id state { id name } } }
+}
+"#;
+
 #[derive(Clone, Serialize)]
 pub struct Issue {
     pub id: String,
@@ -45,6 +61,8 @@ pub struct Issue {
     pub description: Option<String>,
     pub priority: Option<i64>,
     pub state: String,
+    #[serde(skip)]
+    team_id: Option<String>,
     pub branch_name: Option<String>,
     pub url: Option<String>,
     pub assignee_id: Option<String>,
@@ -193,6 +211,74 @@ impl Tracker {
         })
         .await
         .map_err(|_| TrackerError::Timeout)?
+    }
+
+    pub async fn complete_delivery(
+        &self,
+        issue: &Issue,
+        done: &str,
+    ) -> anyhow::Result<(Option<Issue>, bool)> {
+        use anyhow::{Context, ensure};
+        let team = issue
+            .team_id
+            .as_deref()
+            .context("Linear did not report the issue’s team.")?;
+        let states = self
+            .request(
+                DONE_STATE,
+                json!({
+                    "filter": {"team": {"id": {"eq": team}}, "name": {"eqIgnoreCase": done}},
+                }),
+            )
+            .await?;
+        let states = states["workflowStates"]["nodes"]
+            .as_array()
+            .context("Linear did not return workflow states.")?;
+        let [state] = states.as_slice() else {
+            anyhow::bail!(
+                "The configured Done state was not found uniquely on the issue’s Linear team."
+            );
+        };
+        ensure!(
+            state["type"].as_str() == Some("completed")
+                && state["name"]
+                    .as_str()
+                    .is_some_and(|name| normalize_name(name) == normalize_name(done)),
+            "The configured Done state must be a completed Linear state."
+        );
+        let state_id = nonempty(&state["id"]).context("Linear did not return a Done state ID.")?;
+
+        let mut current = self
+            .fetch_issues_by_ids(std::slice::from_ref(&issue.id))
+            .await?;
+        let Some(mut current) = current.pop() else {
+            return Ok((None, false));
+        };
+        if normalize_name(&current.state) == normalize_name(done) {
+            return Ok((Some(current), true));
+        }
+        if !is_deliverable(&self.config, &current)
+            || (current.state != issue.state && normalize_name(&current.state) != "in review")
+            || current.team_id != issue.team_id
+            || current.repository != issue.repository
+        {
+            return Ok((Some(current), false));
+        }
+        let data = self
+            .request(
+                SET_DONE,
+                json!({"id": current.id, "input": {"stateId": state_id}}),
+            )
+            .await?;
+        let result = &data["issueUpdate"];
+        ensure!(
+            result["success"].as_bool() == Some(true)
+                && result["issue"]["id"].as_str() == Some(current.id.as_str())
+                && result["issue"]["state"]["id"].as_str() == Some(state_id.as_str()),
+            "Linear did not confirm that the issue moved to Done."
+        );
+        current.state = done.to_owned();
+        Ok((Some(current), true))
     }
 
     fn scoped_filter(&self, mut filter: Value) -> Value {
@@ -439,6 +525,7 @@ fn normalize(raw: &Value, config: &Config) -> Option<Issue> {
         description: raw["description"].as_str().map(str::to_owned),
         priority: raw["priority"].as_i64(),
         state,
+        team_id: nonempty(&raw["team"]["id"]),
         branch_name: nonempty(&raw["branchName"]),
         url,
         assignee_id,

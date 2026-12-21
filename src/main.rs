@@ -1,6 +1,7 @@
 mod agent;
 mod chat;
 mod config;
+mod delivery;
 mod http;
 mod ledger;
 mod orchestrator;

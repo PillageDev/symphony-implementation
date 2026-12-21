@@ -23,12 +23,13 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     agent::TokenUsage,
     config::{Config, GitHubRepository, RepositoryRoutes},
+    delivery::{self, Delivery},
     ledger::{Ledger, UsageTotals},
     remote::RemoteWorker,
     session_log::{FailureLog, FailureSummary, MAX_FAILURES},
     settings::{RunOverrides, RunSettings},
     tracker::{Issue, Tracker, TrackerError, contains_state, normalize_name},
-    worker::{Monitor, Worker},
+    worker::{Monitor, RunOutcome, Worker},
     workspace::{Workspace, WorkspaceIssue, WorkspaceSettings},
 };
 
@@ -73,6 +74,9 @@ pub enum DashboardCommand {
     },
     RetryNow {
         reply: oneshot::Sender<usize>,
+    },
+    CleanWorkspaces {
+        reply: oneshot::Sender<()>,
     },
 }
 
@@ -150,6 +154,13 @@ struct Retry {
     due_at: DateTime<Utc>,
     error: Option<String>,
     expedited: bool,
+    kind: RetryKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetryKind {
+    Run,
+    Delivery,
 }
 
 struct KnownIssue {
@@ -332,12 +343,27 @@ enum TrackerJob {
     Candidates(u64, Result<Vec<Issue>, TrackerError>),
     DispatchRefresh(u64, Vec<String>, Result<Vec<Issue>, TrackerError>),
     Retries(u64, Vec<String>, Result<Vec<Issue>, TrackerError>),
+    RestoreDeliveries(u64, Vec<String>, Result<Vec<Issue>, TrackerError>),
+    Delivery(u64, String, Result<Box<DeliveryCompletion>>),
     ManualDispatch(
         u64,
         QueueIssue,
         DispatchReply,
         Result<Vec<Issue>, TrackerError>,
     ),
+}
+
+struct DeliveryCompletion {
+    issue: Option<Issue>,
+    number: u64,
+    marked_done: bool,
+}
+
+#[derive(Default, Serialize)]
+struct CleanupReport {
+    cleaned: usize,
+    skipped: usize,
+    failed: usize,
 }
 
 pub struct Orchestrator {
@@ -351,6 +377,9 @@ pub struct Orchestrator {
     revision: u64,
     running: HashMap<String, Running>,
     retries: HashMap<String, Retry>,
+    deliveries: BTreeMap<String, GitHubRepository>,
+    delivery_dirty: bool,
+    next_delivery_restore: Instant,
     cleaning: HashSet<String>,
     candidates: Option<CandidateSnapshot>,
     flow: RunFlow,
@@ -363,10 +392,12 @@ pub struct Orchestrator {
     history: HashMap<String, KnownIssue>,
     history_order: VecDeque<String>,
     events: VecDeque<Activity>,
-    workers: JoinSet<(String, Result<()>)>,
+    workers: JoinSet<(String, Result<RunOutcome>)>,
     worker_ids: HashMap<Id, String>,
     tracker_jobs: JoinSet<TrackerJob>,
     cleanup_jobs: JoinSet<String>,
+    cleanup_sweep: JoinSet<Result<CleanupReport>>,
+    cleanup_report: Option<Value>,
     cleanup_ids: HashMap<Id, String>,
     monitor_signal: Arc<Notify>,
     snapshots: watch::Sender<Arc<Snapshot>>,
@@ -396,6 +427,9 @@ impl Orchestrator {
         remote: Option<Arc<RemoteWorker>>,
     ) -> Result<Self> {
         let (ledger, totals) = Ledger::open(&config.workspace.root)?;
+        let deliveries = ledger
+            .load_deliveries()
+            .context("Could not read pending deliveries")?;
         if let Some(routes) = ledger.load_repository_routes()? {
             let workspace = &mut Arc::make_mut(&mut config).workspace;
             workspace.repositories = routes;
@@ -429,6 +463,9 @@ impl Orchestrator {
             revision: 0,
             running: HashMap::new(),
             retries: HashMap::new(),
+            deliveries,
+            delivery_dirty: false,
+            next_delivery_restore: Instant::now(),
             cleaning: HashSet::new(),
             candidates: None,
             flow: RunFlow::new(),
@@ -445,6 +482,8 @@ impl Orchestrator {
             worker_ids: HashMap::new(),
             tracker_jobs: JoinSet::new(),
             cleanup_jobs: JoinSet::new(),
+            cleanup_sweep: JoinSet::new(),
+            cleanup_report: None,
             cleanup_ids: HashMap::new(),
             monitor_signal: Arc::default(),
             snapshots,
@@ -485,6 +524,7 @@ impl Orchestrator {
                 Some(done) = self.workers.join_next_with_id() => self.worker_done(done),
                 Some(result) = self.tracker_jobs.join_next() => self.tracker_done(result),
                 Some(result) = self.cleanup_jobs.join_next_with_id() => self.cleanup_done(result),
+                Some(result) = self.cleanup_sweep.join_next() => self.cleanup_sweep_done(result),
                 Some(command) = self.dashboard_commands.recv() => self.handle_dashboard_command(command),
                 _ = reload.tick() => self.reload(),
                 _ = checkpoint.tick() => self.checkpoint(),
@@ -503,6 +543,7 @@ impl Orchestrator {
         self.shutting_down = true;
         self.tracker_jobs.shutdown().await;
         self.cleanup_jobs.shutdown().await;
+        self.cleanup_sweep.shutdown().await;
         for entry in self.running.values_mut() {
             stop(entry, Stop::Shutdown);
         }
@@ -526,6 +567,7 @@ impl Orchestrator {
         self.ledger
             .save(self.totals)
             .context("could not write final usage totals")?;
+        self.checkpoint_deliveries();
         Ok(())
     }
 
@@ -534,14 +576,35 @@ impl Orchestrator {
             return;
         }
         let now = Instant::now();
-        if self.has_global_capacity() {
+        if now >= self.next_delivery_restore {
+            let ids = self
+                .deliveries
+                .keys()
+                .filter(|id| !self.retries.contains_key(*id))
+                .cloned()
+                .collect::<Vec<_>>();
+            if !ids.is_empty() {
+                let tracker = self.tracker.clone();
+                let revision = self.revision;
+                self.tracker_jobs.spawn(async move {
+                    let result = tracker.fetch_issues_by_ids(&ids).await;
+                    TrackerJob::RestoreDeliveries(revision, ids, result)
+                });
+                return;
+            }
+        }
+        if !self.dispatch_paused {
+            let capacity = self.has_global_capacity();
             let expedited = self
                 .retries
                 .iter()
                 .filter(|(id, retry)| {
                     retry.expedited
                         && !self.cleaning.contains(*id)
-                        && (retry.due <= now || self.has_state_capacity(&retry.issue.state))
+                        && (retry.kind == RetryKind::Delivery
+                            || (capacity
+                                && (retry.due <= now
+                                    || self.has_state_capacity(&retry.issue.state))))
                 })
                 .map(|(id, _)| id.clone())
                 .collect::<Vec<_>>();
@@ -740,6 +803,12 @@ impl Orchestrator {
                     self.process_retries(ids, result);
                 }
             }
+            TrackerJob::RestoreDeliveries(revision, ids, result) if revision == self.revision => {
+                self.restore_deliveries(ids, result);
+            }
+            TrackerJob::Delivery(revision, id, result) if revision == self.revision => {
+                self.delivery_done(&id, result);
+            }
             TrackerJob::ManualDispatch(revision, candidate, reply, result) => {
                 if !reply.is_closed() {
                     let _ = reply.send(self.finish_manual_dispatch(revision, candidate, result));
@@ -789,6 +858,10 @@ impl Orchestrator {
             DashboardCommand::RetryNow { reply } if !reply.is_closed() => {
                 let count = self.expedite_failed_retries();
                 let _ = reply.send(count);
+            }
+            DashboardCommand::CleanWorkspaces { reply } if !reply.is_closed() => {
+                self.clean_finished_workspaces();
+                let _ = reply.send(());
             }
             _ => {}
         }
@@ -970,6 +1043,7 @@ impl Orchestrator {
                             retry.workspace_config,
                             retry.attempt.saturating_add(1),
                             Some("Retry refresh failed".into()),
+                            retry.kind,
                         );
                     }
                 }
@@ -996,10 +1070,16 @@ impl Orchestrator {
             if contains_state(&self.config.tracker.terminal_states, &issue.state) {
                 self.cleanup(issue.clone(), retry.workspace_config);
                 self.release(&issue, "Issue reached a terminal state");
-            } else if !is_runnable(&self.config, &issue) {
+            } else if match retry.kind {
+                RetryKind::Run => !is_runnable(&self.config, &issue),
+                RetryKind::Delivery => !is_deliverable(&self.config, &issue),
+            } {
                 self.release(&issue, "Issue is no longer eligible");
             } else if issue.repository != retry.issue.repository {
                 self.release(&issue, "Repository routing changed");
+            } else if retry.kind == RetryKind::Delivery {
+                retry.issue = issue;
+                self.start_delivery(retry);
             } else if self.has_global_capacity()
                 && self.has_state_capacity(&issue.state)
                 && !self.is_claimed(&issue)
@@ -1025,9 +1105,141 @@ impl Orchestrator {
                             })
                             .into(),
                     ),
+                    RetryKind::Run,
                 );
             }
         }
+    }
+
+    fn start_delivery(&mut self, retry: Retry) {
+        let id = retry.issue.id.clone();
+        let issue = retry.issue.clone();
+        let config = self.config.clone();
+        let workspace_config = retry.workspace_config.clone();
+        let tracker = self.tracker.clone();
+        let remote = self.remote.clone();
+        let revision = self.revision;
+        self.retries.insert(id.clone(), retry);
+        self.tracker_jobs.spawn(async move {
+            let result = async {
+                let done = config
+                    .tracker
+                    .completion_state()
+                    .context("No completed Linear state is configured for delivery.")?;
+                let repository = delivery::repository(&config, &issue)
+                    .context("No GitHub repository is configured for delivery.")?;
+                let target = WorkspaceIssue::from(&issue);
+                let outcome = if let Some(remote) = remote {
+                    remote
+                        .deliver(&workspace_config, target, repository, issue.title.clone())
+                        .await?
+                } else {
+                    delivery::deliver(
+                        &WorkspaceSettings::local(&workspace_config),
+                        &target,
+                        &repository,
+                        &issue.title,
+                    )
+                    .await
+                };
+                let Delivery::Merged { number } = outcome else {
+                    anyhow::bail!(outcome.description());
+                };
+                let (issue, marked_done) = tracker
+                    .complete_delivery(&issue, done)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Pull request #{number} is merged. Linear still needs the Done update"
+                        )
+                    })?;
+                Ok(Box::new(DeliveryCompletion {
+                    issue,
+                    number,
+                    marked_done,
+                }))
+            }
+            .await;
+            TrackerJob::Delivery(revision, id, result)
+        });
+    }
+
+    fn restore_deliveries(&mut self, ids: Vec<String>, result: Result<Vec<Issue>, TrackerError>) {
+        let mut found: HashMap<_, _> = match result {
+            Ok(issues) => issues
+                .into_iter()
+                .map(|issue| (issue.id.clone(), issue))
+                .collect(),
+            Err(error) => {
+                self.poll_failed("Pending deliveries", error);
+                self.next_delivery_restore = Instant::now() + Duration::from_secs(15);
+                return;
+            }
+        };
+        for id in ids {
+            let Some(issue) = found.remove(&id) else {
+                self.delivery_dirty |= self.deliveries.remove(&id).is_some();
+                continue;
+            };
+            if contains_state(&self.config.tracker.terminal_states, &issue.state) {
+                self.cleanup(issue.clone(), self.config.clone());
+                self.release(&issue, "Issue reached a terminal state");
+            } else if !is_deliverable(&self.config, &issue)
+                || self.deliveries.get(&id) != delivery::repository(&self.config, &issue).as_ref()
+            {
+                self.release(
+                    &issue,
+                    "Pending delivery no longer matches the eligible issue",
+                );
+            } else {
+                self.retry(issue, self.config.clone(), 1, None, RetryKind::Delivery);
+            }
+        }
+        self.checkpoint_deliveries();
+    }
+
+    fn delivery_done(&mut self, id: &str, result: Result<Box<DeliveryCompletion>>) {
+        let Some(retry) = self.retries.remove(id) else {
+            return;
+        };
+        match result {
+            Ok(result) => {
+                let message = if result.marked_done {
+                    format!(
+                        "Merged pull request #{} and moved the issue to Done",
+                        result.number
+                    )
+                } else {
+                    format!(
+                        "Merged pull request #{}; Linear state was changed separately",
+                        result.number
+                    )
+                };
+                let issue = result.issue.unwrap_or(retry.issue);
+                self.known(&issue).last_error = None;
+                if let Some(session) = self.dashboard_history.sessions.iter_mut().find(|session| {
+                    session.issue.issue_id == issue.id && session.outcome == "Ready to ship"
+                }) {
+                    session.outcome = if result.marked_done {
+                        "Merged and done"
+                    } else {
+                        "Merged"
+                    };
+                }
+                if contains_state(&self.config.tracker.terminal_states, &issue.state) {
+                    self.cleanup(issue.clone(), retry.workspace_config);
+                }
+                self.release(&issue, &message);
+            }
+            Err(error) => self.retry(
+                retry.issue,
+                retry.workspace_config,
+                retry.attempt.saturating_add(1),
+                Some(format!("{error:#}")),
+                RetryKind::Delivery,
+            ),
+        }
+        self.publish();
     }
 
     fn dispatch(&mut self, issue: Issue, attempt: Option<u32>) {
@@ -1080,7 +1292,10 @@ impl Orchestrator {
         self.record(&issue, "attempt_started", "Preparing workspace");
     }
 
-    fn worker_done(&mut self, result: Result<(Id, (String, Result<()>)), tokio::task::JoinError>) {
+    fn worker_done(
+        &mut self,
+        result: Result<(Id, (String, Result<RunOutcome>)), tokio::task::JoinError>,
+    ) {
         let (id, result) = match result {
             Ok((task, (issue, result))) => {
                 self.worker_ids.remove(&task);
@@ -1130,6 +1345,23 @@ impl Orchestrator {
                 .filter(|limit| entry.usage.total_tokens >= *limit)
                 .map(|_| "Per-run token budget reached"),
         };
+        if forced.is_none()
+            && matches!(result, Ok(RunOutcome::Deliver))
+            && let Some(repository) = delivery::repository(&self.config, &entry.issue)
+        {
+            self.deliveries.insert(entry.issue.id.clone(), repository);
+            self.delivery_dirty = true;
+            self.checkpoint_deliveries();
+            self.dashboard_history.finish(&entry, "Ready to ship");
+            self.retry(
+                entry.issue,
+                entry.original_config,
+                1,
+                None,
+                RetryKind::Delivery,
+            );
+            return;
+        }
         let error = result.err();
         let failure = if forced.is_some() || error.is_some() {
             let forced = forced.or_else(|| {
@@ -1155,7 +1387,13 @@ impl Orchestrator {
                 "Continued"
             },
         );
-        self.retry(entry.issue, entry.original_config, attempt, failure);
+        self.retry(
+            entry.issue,
+            entry.original_config,
+            attempt,
+            failure,
+            RetryKind::Run,
+        );
     }
 
     fn record_failure(
@@ -1228,6 +1466,7 @@ impl Orchestrator {
         workspace_config: Arc<Config>,
         attempt: u32,
         error: Option<String>,
+        kind: RetryKind,
     ) {
         let delay = if error.is_some() {
             let power = attempt.saturating_sub(1).min(63);
@@ -1247,7 +1486,10 @@ impl Orchestrator {
         self.record(
             &issue,
             "retry_scheduled",
-            error.as_deref().unwrap_or("Continuation queued"),
+            error.as_deref().unwrap_or(match kind {
+                RetryKind::Run => "Continuation queued",
+                RetryKind::Delivery => "Pull request delivery queued",
+            }),
         );
         self.retries.insert(
             issue.id.clone(),
@@ -1261,11 +1503,13 @@ impl Orchestrator {
                 attempt,
                 error,
                 expedited: false,
+                kind,
             },
         );
     }
 
     fn release(&mut self, issue: &Issue, message: &str) {
+        self.delivery_dirty |= self.deliveries.remove(&issue.id).is_some();
         let known = self.known(issue);
         known.status = "released";
         known.retry_attempt = None;
@@ -1300,6 +1544,98 @@ impl Orchestrator {
         if let Some(id) = id {
             self.cleaning.remove(&id);
         }
+    }
+
+    fn clean_finished_workspaces(&mut self) {
+        if !self.cleanup_sweep.is_empty() {
+            return;
+        }
+        let config = self.config.clone();
+        let remote = self.remote.clone();
+        let tracker = self.tracker.clone();
+        let busy = self
+            .running
+            .keys()
+            .chain(self.retries.keys())
+            .chain(self.deliveries.keys())
+            .chain(self.cleaning.iter())
+            .cloned()
+            .collect::<HashSet<_>>();
+        self.cleanup_report = Some(json!({"status": "running"}));
+        self.cleanup_sweep.spawn(async move {
+            let local = WorkspaceSettings::local(&config);
+            let (issues, unknown) = if let Some(remote) = &remote {
+                let ids = remote.list(&config).await?;
+                let issues = tracker.fetch_issues_by_ids(&ids).await?;
+                let unknown = ids.len().saturating_sub(issues.len());
+                (issues, unknown)
+            } else if config.tracker.project_slug.is_some() {
+                (tracker.fetch_issues_by_states(&config.tracker.terminal_states).await?, 0)
+            } else {
+                let ids = Workspace::routed_issue_ids(&local)?;
+                let issues = tracker.fetch_issues_by_ids(&ids).await?;
+                let unknown = ids.len().saturating_sub(issues.len());
+                (issues, unknown)
+            };
+            let mut report = CleanupReport { skipped: unknown, ..CleanupReport::default() };
+            for issue in issues {
+                if busy.contains(&issue.id) || !contains_state(&config.tracker.terminal_states, &issue.state) {
+                    report.skipped += 1;
+                    continue;
+                }
+                if remote.is_none() {
+                    match Workspace::exists(&local, &WorkspaceIssue::from(&issue)) {
+                        Ok(false) => continue,
+                        Ok(true) => {}
+                        Err(_) => {
+                            report.failed += 1;
+                            continue;
+                        }
+                    }
+                }
+                let refreshed = match tracker.fetch_issues_by_ids(std::slice::from_ref(&issue.id)).await {
+                    Ok(issues) => issues.into_iter().next(),
+                    Err(_) => {
+                        report.failed += 1;
+                        continue;
+                    }
+                };
+                let Some(issue) = refreshed.filter(|issue| contains_state(&config.tracker.terminal_states, &issue.state)) else {
+                    report.skipped += 1;
+                    continue;
+                };
+                let target = WorkspaceIssue::from(&issue);
+                let result = if let Some(remote) = &remote {
+                    remote.remove(&config, target).await
+                } else {
+                    Workspace::remove(&local, &target).await
+                };
+                match result {
+                    Ok(()) => report.cleaned += 1,
+                    Err(error) => {
+                        report.failed += 1;
+                        tracing::warn!(issue_identifier = %issue.identifier, %error, "Requested workspace cleanup failed");
+                    }
+                }
+            }
+            Ok(report)
+        });
+        self.publish();
+    }
+
+    fn cleanup_sweep_done(
+        &mut self,
+        result: Result<Result<CleanupReport>, tokio::task::JoinError>,
+    ) {
+        self.cleanup_report = Some(match result {
+            Ok(Ok(report)) => json!({"status": "done", "report": report}),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "Could not list finished workspaces");
+                json!({"status": "failed"})
+            }
+            Err(_) => json!({"status": "failed"}),
+        });
+        self.publish();
     }
 
     fn collect_telemetry(&mut self) {
@@ -1426,6 +1762,7 @@ impl Orchestrator {
 
     fn checkpoint(&mut self) {
         self.checkpoint_failures();
+        self.checkpoint_deliveries();
         if self.ledger_dirty {
             match self.ledger.save(self.totals) {
                 Ok(()) => {
@@ -1438,6 +1775,15 @@ impl Orchestrator {
                     }
                     self.ledger_error = Some("Usage ledger unavailable. Dispatch paused.".into());
                 }
+            }
+        }
+    }
+
+    fn checkpoint_deliveries(&mut self) {
+        if self.delivery_dirty {
+            match self.ledger.save_deliveries(&self.deliveries) {
+                Ok(()) => self.delivery_dirty = false,
+                Err(error) => tracing::warn!(%error, "Could not save pending deliveries"),
             }
         }
     }
@@ -1491,8 +1837,9 @@ impl Orchestrator {
     }
 
     fn is_claimed(&self, issue: &Issue) -> bool {
-        // The running and retry maps are the single authoritative set of reservations.
+        // A saved delivery reserves its issue even before its retry has been restored.
         self.cleaning.contains(&issue.id)
+            || self.deliveries.contains_key(&issue.id)
             || self.running.contains_key(&issue.id)
             || self.retries.contains_key(&issue.id)
             || self
@@ -1560,6 +1907,14 @@ impl Orchestrator {
     }
 
     fn apply_config(&mut self, next: Config) {
+        if !self.cleanup_sweep.is_empty()
+            && (next.tracker.project_slug != self.config.tracker.project_slug
+                || next.tracker.endpoint != self.config.tracker.endpoint
+                || next.tracker.terminal_states != self.config.tracker.terminal_states
+                || next.workspace.root != self.config.workspace.root)
+        {
+            self.cleanup_sweep.abort_all();
+        }
         if next.tracker.kind != self.config.tracker.kind
             || next.tracker.project_slug != self.config.tracker.project_slug
             || next.tracker.endpoint != self.config.tracker.endpoint
@@ -1867,6 +2222,7 @@ impl Orchestrator {
             "repository_routes": self.config.workspace.repositories,
             "repository_settings": self.repository_settings(),
             "run_settings": self.run_settings(),
+            "workspace_cleanup": self.cleanup_report,
             "limits": {
                 "max_concurrent_agents": self.config.agent.max_concurrent_agents,
                 "max_total_tokens": self.config.agent.max_total_tokens,
@@ -1996,6 +2352,7 @@ impl Retry {
             "repository": self.issue.repository,
             "attempt": self.attempt, "due_at": self.due_at, "error": self.error,
             "expedited": self.expedited,
+            "delivery": self.kind == RetryKind::Delivery,
         })
     }
 }
@@ -2029,9 +2386,20 @@ pub fn is_runnable(config: &Config, issue: &Issue) -> bool {
     !issue.repository_blocked && tracker_eligible(config, issue)
 }
 
+pub fn is_deliverable(config: &Config, issue: &Issue) -> bool {
+    !issue.repository_blocked
+        && tracker_scope_matches(config, issue)
+        && (contains_state(&config.tracker.active_states, &issue.state)
+            || normalize_name(&issue.state) == "in review")
+}
+
 fn tracker_eligible(config: &Config, issue: &Issue) -> bool {
+    contains_state(&config.tracker.active_states, &issue.state)
+        && tracker_scope_matches(config, issue)
+}
+
+fn tracker_scope_matches(config: &Config, issue: &Issue) -> bool {
     issue.dispatchable
-        && contains_state(&config.tracker.active_states, &issue.state)
         && !contains_state(&config.tracker.terminal_states, &issue.state)
         && config.tracker.required_labels.iter().all(|label| {
             let label = normalize_name(label);
