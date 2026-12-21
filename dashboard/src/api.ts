@@ -63,6 +63,7 @@ export interface RetryingIssue extends IssueSummary {
   error?: string | null
   expedited?: boolean
   delivery?: boolean
+  held?: boolean
 }
 
 export type WorkspaceCleanup =
@@ -111,6 +112,7 @@ export interface RunSettingsValues {
   max_concurrent_agents: number
   max_concurrent_agents_by_state: Record<string, number>
   max_turns: number
+  max_runs_per_issue: number
   max_retry_backoff_ms: number
   poll_interval_ms: number
   hook_timeout_ms: number

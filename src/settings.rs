@@ -15,6 +15,7 @@ pub struct RunSettings {
     max_concurrent_agents: usize,
     max_concurrent_agents_by_state: BTreeMap<String, usize>,
     max_turns: u32,
+    max_runs_per_issue: u32,
     max_tokens_per_run: Option<u64>,
     max_daily_tokens: Option<u64>,
     max_total_tokens: Option<u64>,
@@ -38,6 +39,7 @@ impl RunSettings {
                 .map(|(state, limit)| (state.clone(), *limit))
                 .collect(),
             max_turns: config.agent.max_turns,
+            max_runs_per_issue: config.agent.max_runs_per_issue,
             max_tokens_per_run: config.agent.max_tokens_per_run,
             max_daily_tokens: config.agent.max_daily_tokens,
             max_total_tokens: config.agent.max_total_tokens,
@@ -56,6 +58,7 @@ impl RunSettings {
         config.agent.max_concurrent_agents_by_state =
             self.max_concurrent_agents_by_state.into_iter().collect();
         config.agent.max_turns = self.max_turns;
+        config.agent.max_runs_per_issue = self.max_runs_per_issue;
         config.agent.max_tokens_per_run = self.max_tokens_per_run;
         config.agent.max_daily_tokens = self.max_daily_tokens;
         config.agent.max_total_tokens = self.max_total_tokens;
@@ -142,6 +145,7 @@ mod tests {
             max_concurrent_agents: 10,
             max_concurrent_agents_by_state: BTreeMap::new(),
             max_turns: 20,
+            max_runs_per_issue: 3,
             max_tokens_per_run: Some(25_000),
             max_daily_tokens: None,
             max_total_tokens: None,

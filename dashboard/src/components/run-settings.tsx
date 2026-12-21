@@ -31,6 +31,7 @@ const budgets: NumericField[] = [
 const dispatch: NumericField[] = [
   { key: "max_concurrent_agents", label: "Maximum concurrent runs", min: 0, description: "Set to 0 to pause new starts." },
   { key: "max_turns", label: "Maximum turns per run", max: 4_294_967_295 },
+  { key: "max_runs_per_issue", label: "Maximum runs per issue", max: 4_294_967_295, description: "Includes retries and continuations. The issue goes on hold at this limit." },
   { key: "poll_interval_ms", label: "Tracker poll interval (ms)" },
   { key: "max_retry_backoff_ms", label: "Maximum retry delay (ms)" },
 ]

@@ -16,6 +16,8 @@ use crate::config::{
 };
 use crate::settings::{MAX_RUN_SETTINGS_BYTES, RunOverrides};
 
+const MAX_ISSUE_RUNS_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct UsageTotals {
     pub budget_day: NaiveDate,
@@ -139,6 +141,22 @@ impl Ledger {
             "Delivery queue is too large"
         );
         self.write_atomic("deliveries", |file| {
+            file.write_all(&bytes).map_err(Into::into)
+        })
+    }
+
+    pub fn load_issue_runs(&self) -> Result<BTreeMap<String, u32>> {
+        self.read_bounded_json("issue-runs", MAX_ISSUE_RUNS_BYTES)
+            .map(Option::unwrap_or_default)
+    }
+
+    pub fn save_issue_runs(&self, counts: &BTreeMap<String, u32>) -> Result<()> {
+        let bytes = serde_json::to_vec(counts)?;
+        ensure!(
+            bytes.len() < MAX_ISSUE_RUNS_BYTES,
+            "Issue run ledger is too large"
+        );
+        self.write_atomic("issue-runs", |file| {
             file.write_all(&bytes).map_err(Into::into)
         })
     }

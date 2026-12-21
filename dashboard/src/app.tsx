@@ -147,7 +147,7 @@ export function App() {
     return () => clearTimeout(timer)
   }, [actionMessage])
 
-  async function dispatchAction(action: "refresh" | "pause" | "resume" | "retry" | { identifier: string }) {
+  async function dispatchAction(action: "refresh" | "pause" | "resume" | "retry" | { identifier: string; runOnce?: boolean }) {
     if (pending) return
     setPending(true)
     setActionMessage("")
@@ -160,11 +160,16 @@ export function App() {
         const { count } = await request<{ count: number }>("retries/now", { method: "POST" })
         setActionMessage(count === 0 ? "No failed runs to queue." : `${count} ${count === 1 ? "retry" : "retries"} queued.${paused ? " Resume dispatch to start them." : ""}`)
       } else if (typeof action === "object") {
-        const { identifier } = action
-        await request<void>(`dispatch/${encodeURIComponent(identifier)}`, {
-          method: "POST", headers: { "Content-Type": "application/json" }, body: "null",
-        })
-        setActionMessage(`${identifier} dispatched.`)
+        const { identifier, runOnce } = action
+        if (runOnce) {
+          await request<void>(`retries/${encodeURIComponent(identifier)}/run-once`, { method: "POST" })
+          setActionMessage(`One run queued for ${identifier}.${paused ? " Resume dispatch to start it." : ""}`)
+        } else {
+          await request<void>(`dispatch/${encodeURIComponent(identifier)}`, {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: "null",
+          })
+          setActionMessage(`${identifier} dispatched.`)
+        }
       } else {
         const paused = action === "pause"
         await request<void>("dispatch/pause", {
@@ -290,12 +295,13 @@ export function App() {
         </div>}
         {hash === "#sessions" && <div className="dashboard-view">
           <AgentSessions snapshot={snapshot} loading={resource.status === "loading" && !snapshot} now={now} onSelect={selectIssue}
+            canRunOnce={connected && !pending} onRunOnce={(identifier) => void dispatchAction({ identifier, runOnce: true })}
             heading={(tabs) => <PageHeading title="Agent sessions">
               {tabs && <div className="flex flex-wrap items-center gap-2">
                 {tabs}
                 <div className="refresh-controls">
                   <Button type="button" variant="secondary" size="sm"
-                    disabled={!connected || pending || !snapshot?.retrying.some((issue) => issue.error && !issue.expedited)}
+                    disabled={!connected || pending || !snapshot?.retrying.some((issue) => issue.error && !issue.expedited && !issue.held)}
                     onClick={() => void dispatchAction("retry")}>
                     <RotateCcw aria-hidden="true" /> Retry all now
                   </Button>

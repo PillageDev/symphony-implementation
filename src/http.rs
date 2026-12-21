@@ -100,6 +100,7 @@ pub async fn bind(
         .route("/{identifier}", get(issue_view))
         .route("/refresh", post(refresh_now))
         .route("/retries/now", post(retry_now))
+        .route("/retries/{identifier}/run-once", post(run_once))
         .route("/workspaces/cleanup", post(clean_workspaces))
         .route("/dispatch/pause", put(set_dispatch_pause))
         .route("/dispatch/{identifier}", post(dispatch_issue))
@@ -350,6 +351,28 @@ async fn clean_workspaces(State(app): State<AppState>) -> Response {
         StatusCode::SERVICE_UNAVAILABLE,
         "workspace_cleanup_unavailable",
         "Could not confirm workspace cleanup. Check the status and try again.",
+    )
+}
+
+async fn run_once(State(app): State<AppState>, Path(identifier): Path<String>) -> Response {
+    let (reply, result) = oneshot::channel();
+    if app
+        .dashboard_commands
+        .try_send(DashboardCommand::RunOnce { identifier, reply })
+        .is_ok()
+    {
+        match tokio::time::timeout(Duration::from_secs(8), result).await {
+            Ok(Ok(Ok(()))) => return StatusCode::NO_CONTENT.into_response(),
+            Ok(Ok(Err(DispatchError::Conflict(message)))) => {
+                return api_error(StatusCode::CONFLICT, "run_once_conflict", message);
+            }
+            _ => {}
+        }
+    }
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "run_once_unavailable",
+        "Could not confirm the run. Check Agent sessions before trying again.",
     )
 }
 
