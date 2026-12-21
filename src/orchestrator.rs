@@ -24,9 +24,10 @@ use crate::{
     agent::TokenUsage,
     config::{Config, GitHubRepository, RepositoryRoutes},
     ledger::{Ledger, UsageTotals},
+    remote::RemoteWorker,
     tracker::{Issue, Tracker, TrackerError, contains_state, normalize_name},
     worker::{Monitor, Worker},
-    workspace::Workspace,
+    workspace::{Workspace, WorkspaceIssue, WorkspaceSettings},
 };
 
 const CONTINUE_DELAY: Duration = Duration::from_secs(1);
@@ -218,6 +219,7 @@ enum TrackerJob {
 
 pub struct Orchestrator {
     config: Arc<Config>,
+    remote: Option<Arc<RemoteWorker>>,
     tracker: Tracker,
     workflow: PathBuf,
     source: Option<String>,
@@ -259,6 +261,7 @@ impl Orchestrator {
         snapshots: watch::Sender<Arc<Snapshot>>,
         refresh: Arc<Refresh>,
         repository_updates: mpsc::Receiver<RepositoryUpdate>,
+        remote: Option<Arc<RemoteWorker>>,
     ) -> Result<Self> {
         let (ledger, totals) = Ledger::open(&config.workspace.root)?;
         if let Some(routes) = ledger.load_repository_routes()? {
@@ -269,6 +272,7 @@ impl Orchestrator {
         let tracker = Tracker::new(Tracker::client()?, config.clone());
         Ok(Self {
             config,
+            remote,
             tracker,
             workflow,
             source: Some(source),
@@ -408,21 +412,26 @@ impl Orchestrator {
 
     fn sweep_on_startup(&mut self) {
         let config = self.config.clone();
+        let remote = self.remote.clone();
         let tracker = self.tracker.clone();
         let revision = self.revision;
         self.tracker_jobs.spawn(async move {
             let result = async {
-                let issues = if config.tracker.project_slug.is_some() {
+                let issues = if let Some(remote) = &remote {
+                    let ids = remote.list(&config).await?;
+                    tracker.fetch_issues_by_ids(&ids).await?
+                } else if config.tracker.project_slug.is_some() {
                     tracker
                         .fetch_issues_by_states(&config.tracker.terminal_states)
                         .await?
                 } else {
-                    let ids = Workspace::routed_issue_ids(&config)?;
+                    let ids = Workspace::routed_issue_ids(&WorkspaceSettings::local(&config))?;
                     tracker.fetch_issues_by_ids(&ids).await?
                 };
                 for issue in issues {
                     if contains_state(&config.tracker.terminal_states, &issue.state)
-                        && let Err(error) = Workspace::remove(&config, &issue).await
+                        && let Err(error) =
+                            remove_workspace(&config, remote.as_deref(), &issue).await
                     {
                         tracing::warn!(issue_id = %issue.id, issue_identifier = %issue.identifier,
                             %error, "Startup workspace cleanup failed");
@@ -694,6 +703,7 @@ impl Orchestrator {
             tracker: self.tracker.clone(),
             cancel: cancel.clone(),
             monitor: monitor.clone(),
+            remote: self.remote.clone(),
         };
         let work_id = id.clone();
         let task = self
@@ -848,8 +858,9 @@ impl Orchestrator {
             return;
         }
         let id = issue.id.clone();
+        let remote = self.remote.clone();
         let task = self.cleanup_jobs.spawn(async move {
-            if let Err(error) = Workspace::remove(&config, &issue).await {
+            if let Err(error) = remove_workspace(&config, remote.as_deref(), &issue).await {
                 tracing::warn!(issue_id = %issue.id, issue_identifier = %issue.identifier,
                     %error, "Terminal workspace cleanup failed");
             }
@@ -1404,6 +1415,31 @@ impl Orchestrator {
             tracker: Some(self.tracker.clone()),
         }));
     }
+}
+
+async fn remove_workspace(
+    config: &Config,
+    remote: Option<&RemoteWorker>,
+    issue: &Issue,
+) -> Result<()> {
+    if let Some(remote) = remote {
+        for delay in [2, 5] {
+            if remote
+                .remove(config, WorkspaceIssue::from(issue))
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+        }
+        return remote.remove(config, WorkspaceIssue::from(issue)).await;
+    }
+    Workspace::remove(
+        &WorkspaceSettings::local(config),
+        &WorkspaceIssue::from(issue),
+    )
+    .await
 }
 
 impl Running {

@@ -28,9 +28,10 @@ use tokio::{
 };
 
 use crate::{
-    chat::{Chat, ChatError, ChatRequest, Decision, MAX_CHAT_BODY, Operator, random_id},
+    chat::{Chat, ChatError, ChatRequest, Decision, MAX_CHAT_BODY, Operator},
     config::{MAX_REPOSITORY_SETTINGS_BYTES, validate_repository_routes},
     orchestrator::{Refresh, RepositoryUpdate, RepositoryUpdateError, Snapshot},
+    process::random_id,
 };
 
 const COOKIE: &str = "symphony_session";

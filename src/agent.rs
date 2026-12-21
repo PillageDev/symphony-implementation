@@ -1,13 +1,16 @@
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout},
-    task::JoinHandle,
     time::{Instant, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
@@ -15,6 +18,8 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config::Config,
     process::{self, ProcessGroup},
+    remote::{RemoteWorker, WorkerStream},
+    workspace::WorkspaceIssue,
 };
 
 const MAX_FRAME_BYTES: usize = 10 * 1024 * 1024;
@@ -61,8 +66,26 @@ struct Transport {
     child: ProcessGroup,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
-    stderr_drain: JoinHandle<()>,
     cwd: String,
+    git_dir: Option<PathBuf>,
+    shutdown_timeout: Option<Duration>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct AppServer {
+    command: String,
+    base_url: Option<String>,
+    ephemeral_auth: bool,
+}
+
+impl AppServer {
+    fn new(config: &Config, ephemeral_auth: bool) -> Self {
+        Self {
+            command: config.codex.command.clone(),
+            base_url: config.codex.base_url.clone(),
+            ephemeral_auth,
+        }
+    }
 }
 
 pub struct Session {
@@ -70,7 +93,7 @@ pub struct Session {
     pid: Option<u32>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
-    stderr_drain: JoinHandle<()>,
+    shutdown_timeout: Option<Duration>,
     cwd: String,
     approval_policy: Value,
     turn_sandbox: Option<Value>,
@@ -97,16 +120,68 @@ impl Session {
         cancel: &CancellationToken,
         events: EventSink,
     ) -> Result<Self> {
-        let api_key = (config.codex.command.trim() == "codex app-server")
-            .then(|| config.codex_api_key())
-            .flatten();
+        let api_key = login_key(config);
         let launch = Self::launch(config, workspace, temp_directory, api_key.is_some(), cancel);
+        Self::connect(config, title, api_key, cancel, events, launch).await
+    }
+
+    pub async fn start_remote(
+        config: &Config,
+        worker: &RemoteWorker,
+        issue: WorkspaceIssue,
+        title: &str,
+        cancel: &CancellationToken,
+        events: EventSink,
+    ) -> Result<Self> {
+        let api_key = login_key(config);
+        let launch = worker
+            .open(
+                config,
+                issue,
+                AppServer::new(config, api_key.is_some()),
+                cancel,
+            )
+            .await
+            .map(
+                |WorkerStream {
+                     child,
+                     stdin,
+                     stdout,
+                     cwd,
+                     git_dir,
+                 }| Transport {
+                    child,
+                    stdin,
+                    stdout,
+                    cwd,
+                    git_dir: Some(git_dir),
+                    shutdown_timeout: Some(
+                        Duration::from_millis(config.hooks.timeout_ms) + Duration::from_secs(4),
+                    ),
+                },
+            );
+        Self::connect(config, title, api_key, cancel, events, launch).await
+    }
+
+    pub fn workspace(&self) -> &Path {
+        Path::new(&self.cwd)
+    }
+
+    async fn connect(
+        config: &Config,
+        title: &str,
+        api_key: Option<String>,
+        cancel: &CancellationToken,
+        events: EventSink,
+        launch: Result<Transport>,
+    ) -> Result<Self> {
         let Transport {
             child,
             stdin,
             stdout,
-            stderr_drain,
             cwd,
+            git_dir,
+            shutdown_timeout,
         } = match launch {
             Ok(transport) => transport,
             Err(error) => {
@@ -122,16 +197,20 @@ impl Session {
                 return Err(error);
             }
         };
-        let pid = child.id();
+        let pid = if shutdown_timeout.is_none() {
+            child.id()
+        } else {
+            None
+        };
         let mut session = Self {
             child,
             pid,
             stdin,
             stdout,
-            stderr_drain,
+            shutdown_timeout,
             cwd,
             approval_policy: config.codex.approval_policy.clone(),
-            turn_sandbox: config.codex.turn_sandbox_policy.clone(),
+            turn_sandbox: worker_sandbox(config, git_dir.as_deref()),
             read_timeout: Duration::from_millis(config.codex.read_timeout_ms),
             turn_timeout: Duration::from_millis(config.codex.turn_timeout_ms),
             thread_id: String::new(),
@@ -174,43 +253,11 @@ impl Session {
             })?
             .to_owned();
 
-        let base_url = config.codex.base_url.as_deref();
-        let use_gateway = base_url.is_some() && config.codex.command.trim() == "codex app-server";
-        let command = if use_gateway {
-            // An explicit gateway uses API-key auth and cannot load a saved ChatGPT session.
-            r#"exec codex -c 'cli_auth_credentials_store="ephemeral"' -c 'model_provider="openai"' -c "$SYMPHONY_CODEX_BASE_CONFIG" app-server"#
-        } else if ephemeral_auth {
-            r#"exec codex -c 'cli_auth_credentials_store="ephemeral"' app-server"#
-        } else {
-            &config.codex.command
-        };
-        let mut command = process::shell(workspace, command, &config.tracker.secret_env);
-        if let Some(url) = base_url {
-            command.env("OPENAI_BASE_URL", url).env(
-                "SYMPHONY_CODEX_BASE_CONFIG",
-                format!("openai_base_url={}", json!(url)),
-            );
-        }
-        if use_gateway || ephemeral_auth {
-            command
-                .env_remove("OPENAI_API_KEY")
-                .env_remove("CODEX_API_KEY");
-        }
-        command
-            .env("TMPDIR", temp_directory)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = ProcessGroup::spawn(&mut command).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                anyhow!("codex_not_found: unable to launch the configured shell")
-            } else {
-                anyhow!(
-                    "port_exit: unable to start the app-server process ({})",
-                    error.kind()
-                )
-            }
-        })?;
+        let mut child = AppServer::new(config, ephemeral_auth).spawn(
+            workspace,
+            temp_directory,
+            &config.tracker.secret_env,
+        )?;
         let stdin = child
             .stdin
             .take()
@@ -221,21 +268,13 @@ impl Session {
                 .take()
                 .context("port_exit: missing app-server stdout")?,
         );
-        let mut stderr = child
-            .stderr
-            .take()
-            .context("port_exit: missing app-server stderr")?;
-        let stderr_drain = tokio::spawn(async move {
-            // The app-server writes diagnostics and potentially sensitive context to stderr.
-            // Drain it without mixing it into JSON-RPC or retaining unbounded child output.
-            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-        });
         Ok(Transport {
             child,
             stdin,
             stdout,
-            stderr_drain,
             cwd,
+            git_dir: None,
+            shutdown_timeout: None,
         })
     }
 
@@ -275,10 +314,7 @@ impl Session {
             )
             .await?;
         }
-        let started = self
-            .request(
-                "thread/start",
-                json!({
+        let mut params = json!({
                     "cwd": self.cwd,
                     "approvalPolicy": self.approval_policy,
                     "sandbox": config.codex.thread_sandbox,
@@ -289,10 +325,11 @@ impl Session {
                         }
                     },
                     "ephemeral": false
-                }),
-                cancel,
-            )
-            .await?;
+        });
+        if let Some(model) = &config.codex.model {
+            params["model"] = json!(model);
+        }
+        let started = self.request("thread/start", params, cancel).await?;
         self.thread_id = identity(&started, "/thread/id", "thread/start")?.to_owned();
 
         let name: String = title
@@ -392,6 +429,12 @@ impl Session {
     }
 
     pub async fn shutdown(mut self) {
+        if let Some(deadline) = self.shutdown_timeout {
+            drop(self.stdin);
+            if timeout(deadline, self.child.wait()).await.is_ok() {
+                return;
+            }
+        }
         self.child.terminate();
         let _ = timeout(Duration::from_secs(3), self.child.wait()).await;
     }
@@ -750,10 +793,68 @@ impl Session {
     }
 }
 
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.stderr_drain.abort();
+impl AppServer {
+    pub fn spawn(
+        &self,
+        workspace: &Path,
+        temp_directory: &Path,
+        strip_env: &[String],
+    ) -> Result<ProcessGroup> {
+        let base_url = self.base_url.as_deref();
+        let use_gateway = base_url.is_some() && self.command.trim() == "codex app-server";
+        let command = if use_gateway {
+            r#"exec codex -c 'cli_auth_credentials_store="ephemeral"' -c 'model_provider="openai"' -c "$SYMPHONY_CODEX_BASE_CONFIG" app-server"#
+        } else if self.ephemeral_auth {
+            r#"exec codex -c 'cli_auth_credentials_store="ephemeral"' app-server"#
+        } else {
+            &self.command
+        };
+        let mut command = process::shell(workspace, command, strip_env);
+        if let Some(url) = base_url {
+            command.env("OPENAI_BASE_URL", url).env(
+                "SYMPHONY_CODEX_BASE_CONFIG",
+                format!("openai_base_url={}", json!(url)),
+            );
+        }
+        if use_gateway || self.ephemeral_auth {
+            command
+                .env_remove("OPENAI_API_KEY")
+                .env_remove("CODEX_API_KEY");
+        }
+        command
+            .env("TMPDIR", temp_directory)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            // Keep child diagnostics and potentially sensitive context out of the protocol and logs.
+            .stderr(Stdio::null());
+        ProcessGroup::spawn(&mut command).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                anyhow!("codex_not_found: unable to launch the configured shell")
+            } else {
+                anyhow!(
+                    "port_exit: unable to start the app-server process ({})",
+                    error.kind()
+                )
+            }
+        })
     }
+}
+
+fn login_key(config: &Config) -> Option<String> {
+    (config.codex.command.trim() == "codex app-server")
+        .then(|| config.codex_api_key())
+        .flatten()
+}
+
+fn worker_sandbox(config: &Config, git_dir: Option<&Path>) -> Option<Value> {
+    let mut policy = config.codex.turn_sandbox_policy.clone()?;
+    if let Some(path) = git_dir
+        && policy["type"] == "workspaceWrite"
+        && let Some(roots) = policy["writableRoots"].as_array_mut()
+    {
+        roots.push(json!(path));
+    }
+    Some(policy)
 }
 
 fn identity<'a>(message: &'a Value, path: &str, method: &str) -> Result<&'a str> {

@@ -13,8 +13,9 @@ use crate::{
     agent::{Event, EventSink, Session, TokenUsage},
     config::Config,
     orchestrator::is_runnable,
+    remote::RemoteWorker,
     tracker::{Issue, Tracker},
-    workspace::Workspace,
+    workspace::{Workspace, WorkspaceIssue, WorkspaceSettings},
 };
 
 const CONTINUE: &str = "Continue the existing issue from the current workspace and conversation. Follow the workflow and finish any remaining work. Stop once the requested changes and handoff are complete.";
@@ -63,27 +64,67 @@ pub struct Worker {
     pub tracker: Tracker,
     pub cancel: CancellationToken,
     pub monitor: Monitor,
+    pub remote: Option<Arc<RemoteWorker>>,
 }
 
 impl Worker {
     pub async fn run(mut self) -> Result<()> {
         let prompt = self.config.render_prompt(&self.issue, self.attempt)?;
-        let workspace = Workspace::prepare(&self.config, &self.issue, &self.cancel).await?;
+        let target = WorkspaceIssue::from(&self.issue);
+        let title = format!("{}: {}", self.issue.identifier, self.issue.title);
+        if let Some(remote) = &self.remote {
+            let mut session = Session::start_remote(
+                &self.config,
+                remote,
+                target,
+                &title,
+                &self.cancel,
+                self.event_sink(),
+            )
+            .await?;
+            self.monitor
+                .update(|data| data.workspace = Some(session.workspace().to_owned()));
+            let result = self.run_turns(&mut session, &prompt).await;
+            session.shutdown().await;
+            return result;
+        }
+        let settings = WorkspaceSettings::local(&self.config);
+        let workspace = Workspace::prepare(&settings, &target, &self.cancel).await?;
         self.monitor
             .update(|data| data.workspace = Some(workspace.path.clone()));
-        let result = match workspace.before_run(&self.config, &self.cancel).await {
-            Ok(()) => self.run_session(&workspace, &prompt).await,
+        let result = match workspace.before_run(&settings, &self.cancel).await {
+            Ok(()) => self.run_session(&workspace, &title, &prompt).await,
             Err(error) => Err(error),
         };
-        workspace.after_run(&self.config).await;
+        workspace.after_run(&settings).await;
         result
     }
 
-    async fn run_session(&mut self, workspace: &Workspace, prompt: &str) -> Result<()> {
+    async fn run_session(
+        &mut self,
+        workspace: &Workspace,
+        title: &str,
+        prompt: &str,
+    ) -> Result<()> {
+        let mut session = Session::start(
+            &self.config,
+            &workspace.validated_path()?,
+            &workspace.temp_directory()?,
+            title,
+            &self.cancel,
+            self.event_sink(),
+        )
+        .await?;
+        let result = self.run_turns(&mut session, prompt).await;
+        session.shutdown().await;
+        result
+    }
+
+    fn event_sink(&self) -> EventSink {
         let monitor = self.monitor.clone();
         let cancellation = self.cancel.clone();
         let token_limit = self.config.agent.max_tokens_per_run;
-        let events: EventSink = Box::new(move |mut event| {
+        Box::new(move |mut event| {
             monitor.update(|data| {
                 data.last_activity = Some(Instant::now());
                 if event.event == "session_started" {
@@ -103,19 +144,7 @@ impl Worker {
                 }
                 data.events.push_back(event);
             });
-        });
-        let mut session = Session::start(
-            &self.config,
-            &workspace.validated_path()?,
-            &workspace.temp_directory()?,
-            &format!("{}: {}", self.issue.identifier, self.issue.title),
-            &self.cancel,
-            events,
-        )
-        .await?;
-        let result = self.run_turns(&mut session, prompt).await;
-        session.shutdown().await;
-        result
+        })
     }
 
     async fn run_turns(&mut self, session: &mut Session, prompt: &str) -> Result<()> {

@@ -1,9 +1,6 @@
 use std::{
     collections::HashMap,
     env,
-    fmt::Write as _,
-    fs::File,
-    io::Read,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -16,6 +13,7 @@ use tokio::sync::Semaphore;
 use crate::{
     config::Config,
     orchestrator::Snapshot,
+    process::random_id,
     tracker::{
         TrackerError,
         chat::{Lookup, PendingWrite, WritePreview, WriteResult, safe_link},
@@ -645,14 +643,4 @@ fn nonempty_env(name: &str) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-}
-
-pub fn random_id() -> std::io::Result<String> {
-    let mut bytes = [0u8; 32];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    let mut result = String::with_capacity(64);
-    for byte in bytes {
-        let _ = write!(result, "{byte:02x}");
-    }
-    Ok(result)
 }

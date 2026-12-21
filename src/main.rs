@@ -5,6 +5,7 @@ mod http;
 mod ledger;
 mod orchestrator;
 mod process;
+mod remote;
 mod tracker;
 mod worker;
 mod workspace;
@@ -34,6 +35,22 @@ async fn main() -> std::process::ExitCode {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("worker-stdio")) {
+        let result = if env::args_os().len() == 2 {
+            match protect_process() {
+                Ok(()) => remote::serve().await,
+                Err(error) => Err(error),
+            }
+        } else {
+            Err(anyhow::anyhow!("worker-stdio does not accept arguments"))
+        };
+        // An SSH connection may close while an OS stdin read is pending. The
+        // workspace lease and child process are already released by serve().
+        if result.is_err() {
+            tracing::error!("SSH worker could not complete its stdio operation");
+        }
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
+    }
     match run().await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
@@ -52,6 +69,7 @@ async fn run() -> Result<()> {
     let source = read_workflow(&workflow)?;
     let config = Arc::new(Config::parse(&workflow, &source)?);
     config.validate_dispatch()?;
+    let remote_worker = remote::RemoteWorker::from_env()?.map(Arc::new);
     let (publisher, subscriber) = watch::channel(Arc::new(Snapshot::default()));
     let refresh = Arc::new(Refresh::default());
     let (repository_updates, repository_commands) = tokio::sync::mpsc::channel(4);
@@ -62,6 +80,7 @@ async fn run() -> Result<()> {
         publisher,
         refresh.clone(),
         repository_commands,
+        remote_worker,
     )?;
     let shutdown = CancellationToken::new();
     let signal = shutdown.clone();
