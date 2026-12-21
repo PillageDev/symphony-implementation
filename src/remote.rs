@@ -20,7 +20,7 @@ use crate::{
     agent::AppServer,
     config::{Config, GitHubRepository, Hooks},
     process::{ProcessGroup, random_id},
-    session_log::{Diagnostics, Phase, Source, StderrCapture},
+    session_log::{Diagnostics, Phase, Source, StderrCapture, WorkspaceFailure, WorkspaceStep},
     workspace::{Workspace, WorkspaceIssue, WorkspaceSettings},
 };
 
@@ -71,10 +71,19 @@ enum Operation {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Reply {
-    Ready { cwd: String, git_dir: PathBuf },
+    Ready {
+        cwd: String,
+        git_dir: PathBuf,
+    },
     Removed,
-    Workspaces { issue_ids: Vec<String> },
-    Failed { stage: Stage },
+    Workspaces {
+        issue_ids: Vec<String>,
+    },
+    Failed {
+        stage: Stage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<WorkspaceFailure>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -85,6 +94,25 @@ enum Stage {
     Launch,
     Cleanup,
     List,
+}
+
+impl Reply {
+    fn failed(stage: Stage) -> Self {
+        Self::Failed {
+            stage,
+            workspace: None,
+        }
+    }
+
+    fn workspace_failed(settings: &WorkspaceSettings, error: &anyhow::Error) -> Self {
+        Self::Failed {
+            stage: Stage::Workspace,
+            workspace: settings
+                .diagnostics
+                .as_ref()
+                .map(|log| log.workspace_failure(error)),
+        }
+    }
 }
 
 impl Stage {
@@ -283,10 +311,17 @@ impl RemoteWorker {
             }
             let reply = read_frame(&mut channel.stdout).await
                 .context("no valid SSH worker response; check connectivity, SSH key, pinned host key, and worker installation")?;
-            if let Reply::Failed { stage } = reply {
+            if let Reply::Failed { stage, workspace } = reply {
                 if let Some(log) = diagnostics {
                     match stage {
-                        Stage::Workspace => log.remote_phase_hint(Phase::Workspace),
+                        Stage::Workspace => {
+                            log.remote_phase_hint(Phase::Workspace);
+                            if let Some(failure) = workspace {
+                                log.record_workspace_failure(failure);
+                            } else {
+                                log.legacy_workspace_failure();
+                            }
+                        }
                         Stage::Launch => log.remote_phase_hint(Phase::Startup),
                         _ => {}
                     }
@@ -409,23 +444,11 @@ pub async fn serve() -> Result<()> {
     let request: Request = match timeout(CONNECTION_TIMEOUT, read_frame(&mut stdin)).await {
         Ok(Ok(request)) => request,
         _ => {
-            return write_frame(
-                &mut stdout,
-                &Reply::Failed {
-                    stage: Stage::Protocol,
-                },
-            )
-            .await;
+            return write_frame(&mut stdout, &Reply::failed(Stage::Protocol)).await;
         }
     };
     if request.version != VERSION || !valid_root(&request.root) || request.hooks.timeout_ms == 0 {
-        return write_frame(
-            &mut stdout,
-            &Reply::Failed {
-                stage: Stage::Protocol,
-            },
-        )
-        .await;
+        return write_frame(&mut stdout, &Reply::failed(Stage::Protocol)).await;
     }
     let mut secret_env = request.secret_env;
     secret_env.extend(["LINEAR_API_KEY".into(), "LINEAR_API_KEY_FILE".into()]);
@@ -440,7 +463,7 @@ pub async fn serve() -> Result<()> {
         Operation::List => {
             let reply = match Workspace::routed_issue_ids(&settings) {
                 Ok(issue_ids) => Reply::Workspaces { issue_ids },
-                Err(_) => Reply::Failed { stage: Stage::List },
+                Err(_) => Reply::failed(Stage::List),
             };
             write_frame(&mut stdout, &reply).await
         }
@@ -448,9 +471,7 @@ pub async fn serve() -> Result<()> {
             let reply = if Workspace::remove(&settings, &issue).await.is_ok() {
                 Reply::Removed
             } else {
-                Reply::Failed {
-                    stage: Stage::Cleanup,
-                }
+                Reply::failed(Stage::Cleanup)
             };
             write_frame(&mut stdout, &reply).await
         }
@@ -469,13 +490,7 @@ async fn serve_session(
     app_server: &AppServer,
 ) -> Result<()> {
     if issue.repository.is_none() || issue.id.is_empty() || issue.identifier.is_empty() {
-        return write_frame(
-            &mut stdout,
-            &Reply::Failed {
-                stage: Stage::Protocol,
-            },
-        )
-        .await;
+        return write_frame(&mut stdout, &Reply::failed(Stage::Protocol)).await;
     }
     let cancel = CancellationToken::new();
     let signal = cancel.clone();
@@ -496,14 +511,11 @@ async fn serve_session(
             _ = stdin.fill_buf() => { cancel.cancel(); return Ok(()) }
             result = Workspace::prepare(settings, issue, &cancel) => result,
         };
-        let Ok(workspace) = prepared else {
-            return write_frame(
-                &mut stdout,
-                &Reply::Failed {
-                    stage: Stage::Workspace,
-                },
-            )
-            .await;
+        let workspace = match prepared {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                return write_frame(&mut stdout, &Reply::workspace_failed(settings, &error)).await;
+            }
         };
         let result = run_app_server(
             &mut stdin,
@@ -540,6 +552,9 @@ async fn run_app_server(
         result = workspace.before_run(settings, cancel) => result,
     };
     let paths = setup.and_then(|()| {
+        if let Some(log) = diagnostics {
+            log.workspace_step(WorkspaceStep::AppServerPaths);
+        }
         let path = workspace.validated_path()?;
         let cwd = path
             .to_str()
@@ -551,14 +566,9 @@ async fn run_app_server(
             .to_path_buf();
         Ok((cwd, path, git_dir, workspace.temp_directory()?))
     });
-    let Ok((cwd, path, git_dir, temp)) = paths else {
-        return write_frame(
-            stdout,
-            &Reply::Failed {
-                stage: Stage::Workspace,
-            },
-        )
-        .await;
+    let (cwd, path, git_dir, temp) = match paths {
+        Ok(paths) => paths,
+        Err(error) => return write_frame(stdout, &Reply::workspace_failed(settings, &error)).await,
     };
     if cancel.is_cancelled() {
         return Ok(());
@@ -567,13 +577,7 @@ async fn run_app_server(
         log.phase(Phase::Startup);
     }
     let Ok(mut child) = app_server.spawn(&path, &temp, &settings.secret_env) else {
-        return write_frame(
-            stdout,
-            &Reply::Failed {
-                stage: Stage::Launch,
-            },
-        )
-        .await;
+        return write_frame(stdout, &Reply::failed(Stage::Launch)).await;
     };
     let stderr = diagnostics.and_then(|log| log.capture(child.stderr.take(), Source::Codex));
     let mut child_in = child.stdin.take().context("Codex stdin is unavailable")?;

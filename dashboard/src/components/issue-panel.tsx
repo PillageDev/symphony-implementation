@@ -1,8 +1,9 @@
-import { FolderOpen, Terminal } from "lucide-react"
+import { ChevronRight, FolderOpen, Terminal } from "lucide-react"
 import { safeLink, useResource } from "@/api"
 import type { IssueDetails, SessionFailure } from "@/api"
 import { age, eventLabel, number, retryDelay, time } from "@/format"
 import { ActivityList, Notice, StatusBadge, TrackerLink } from "./operations"
+import { Disclosure } from "./ui/collapsible"
 import { ScrollArea } from "./ui/scroll-area"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "./ui/sheet"
 import { Skeleton } from "./ui/skeleton"
@@ -79,19 +80,29 @@ export function IssuePanel({ selection, now, onClose, restoreFocus }: {
                     {retry && <>
                       <div><dt>Attempt</dt><dd>{number(retry.attempt)}</dd></div>
                       <div><dt>Next retry</dt><dd>{retryDelay(retry.due_at, now)} ({time(retry.due_at)})</dd></div>
-                      {retry.error && <div><dt>Retry reason</dt><dd>{retry.error}</dd></div>}
+                      {retry.error && !failure.data && <div><dt>Retry reason</dt><dd>{retry.error}</dd></div>}
                     </>}
                     {details.attempts?.restart_count != null && <div><dt>Restarts</dt><dd>{number(details.attempts.restart_count)}</dd></div>}
                   </dl>
                 </section>
-                {details.last_error && <Notice>{details.last_error}</Notice>}
+                {details.last_error && !retry?.error && !failure.data && <Notice>{details.last_error}</Notice>}
                 {details.workspace?.path && <section className="detail-section">
                   <h3><FolderOpen size={16} aria-hidden="true" /> Workspace</h3>
                   <code className="path-value">{details.workspace.path}</code>
                 </section>}
                 <section className="detail-section">
-                  <h3>Recent events</h3>
-                  {details.recent_events?.length ? <ActivityList events={details.recent_events} /> : <p className="usage-empty">No recent events for this issue.</p>}
+                  {failure.data ? <Disclosure trigger={
+                    <button type="button" className="flex min-h-9 items-center gap-2 text-sm font-medium">
+                      <ChevronRight className="disclosure-caret" size={15} aria-hidden="true" /> Recent events
+                    </button>
+                  }>
+                    {details.recent_events?.length ? <ActivityList events={details.recent_events} />
+                      : <p className="usage-empty">No recent events for this issue.</p>}
+                  </Disclosure> : <>
+                    <h3>Recent events</h3>
+                    {details.recent_events?.length ? <ActivityList events={details.recent_events} />
+                      : <p className="usage-empty">No recent events for this issue.</p>}
+                  </>}
                 </section>
               </>
             )}

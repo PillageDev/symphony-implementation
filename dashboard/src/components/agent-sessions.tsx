@@ -93,13 +93,22 @@ export function AgentSessions({ snapshot, loading, now, onSelect, heading }: {
           <TableHeader><TableRow>
             <TableHead scope="col">Issue</TableHead><TableHead scope="col">Next retry</TableHead>
             <TableHead scope="col">Attempt</TableHead><TableHead scope="col">Reason</TableHead>
+            <TableHead scope="col" className="text-right">Action</TableHead>
           </TableRow></TableHeader>
-          <TableBody>{retrying.map((issue) => <TableRow key={issue.issue_id}>
-            <TableCell><SessionIssue issue={issue} onSelect={onSelect} /></TableCell>
-            <TableCell className="mono tone-amber">{retryDelay(issue.due_at, now)}</TableCell>
-            <TableCell className="mono">{number(issue.attempt)}</TableCell>
-            <TableCell className="reason">{issue.error || "Continuation"}</TableCell>
-          </TableRow>)}</TableBody>
+          <TableBody>{retrying.map((issue) => {
+            const failure = issue.error ? failed.find((log) => log.issue_identifier === issue.issue_identifier) : undefined
+            return <TableRow key={issue.issue_id}>
+              <TableCell><SessionIssue issue={issue} onSelect={onSelect} /></TableCell>
+              <TableCell className="mono tone-amber">{retryDelay(issue.due_at, now)}</TableCell>
+              <TableCell className="mono">{number(issue.attempt)}</TableCell>
+              <TableCell className="reason">{issue.error || "Continuation"}</TableCell>
+              <TableCell className="text-right">{failure && <Button type="button" variant="secondary" size="sm" aria-haspopup="dialog"
+                aria-label={`View latest failure log for ${issue.issue_identifier}`}
+                onClick={(event) => onSelect(issue.issue_identifier, event.currentTarget, issue.issue_title, issue.issue_url, failure.id)}>
+                View log <ChevronRight aria-hidden="true" />
+              </Button>}</TableCell>
+            </TableRow>
+          })}</TableBody>
         </Table> : <Empty icon={Hourglass} title="The retry queue is clear" detail="Sessions waiting to resume will appear here." />}
       </TabsContent>
       <TabsContent value="failed" className="panel">
