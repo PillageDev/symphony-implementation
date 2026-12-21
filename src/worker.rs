@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     agent::{Event, EventSink, Session, TokenUsage},
     config::Config,
+    delivery::{self, DELIVERY_PROMPT},
     orchestrator::is_runnable,
     remote::RemoteWorker,
     session_log::{Diagnostics, Phase},
@@ -70,8 +71,14 @@ pub struct Worker {
     pub remote: Option<Arc<RemoteWorker>>,
 }
 
+#[derive(PartialEq, Eq)]
+pub enum RunOutcome {
+    Continue,
+    Deliver,
+}
+
 impl Worker {
-    pub async fn run(mut self) -> Result<()> {
+    pub async fn run(mut self) -> Result<RunOutcome> {
         self.monitor.diagnostics.phase(Phase::Prompt);
         let prompt = self.config.render_prompt(&self.issue, self.attempt)?;
         let target = WorkspaceIssue::from(&self.issue);
@@ -123,7 +130,7 @@ impl Worker {
         workspace: &Workspace,
         title: &str,
         prompt: &str,
-    ) -> Result<()> {
+    ) -> Result<RunOutcome> {
         let mut session = Session::start(
             &self.config,
             &workspace.validated_path()?,
@@ -166,12 +173,24 @@ impl Worker {
         })
     }
 
-    async fn run_turns(&mut self, session: &mut Session, prompt: &str) -> Result<()> {
+    async fn run_turns(&mut self, session: &mut Session, prompt: &str) -> Result<RunOutcome> {
+        let can_deliver = self.config.tracker.completion_state().is_some()
+            && delivery::repository(&self.config, &self.issue).is_some();
         for turn in 0..self.config.agent.max_turns {
             let guidance = if turn == 0 { prompt } else { CONTINUE };
+            let delivery_guidance;
+            let guidance = if can_deliver {
+                delivery_guidance = format!("{guidance}\n\n{DELIVERY_PROMPT}");
+                &delivery_guidance
+            } else {
+                guidance
+            };
             self.monitor.diagnostics.phase(Phase::Turn);
             self.monitor.diagnostics.turn(turn + 1);
             session.turn(guidance, &self.cancel).await?;
+            if can_deliver && session.delivery_requested() && !self.cancel.is_cancelled() {
+                return Ok(RunOutcome::Deliver);
+            }
             self.monitor.diagnostics.phase(Phase::Tracker);
             let ids = [self.issue.id.clone()];
             let refreshed = tokio::select! {
@@ -179,7 +198,7 @@ impl Worker {
                 result = self.tracker.fetch_issues_by_ids(&ids) => result?,
             };
             let Some(issue) = refreshed.into_iter().next() else {
-                return Ok(());
+                return Ok(RunOutcome::Continue);
             };
             self.monitor
                 .update(|data| data.latest_issue = Some(issue.clone()));
@@ -188,7 +207,7 @@ impl Worker {
             }
             self.issue = issue;
         }
-        Ok(())
+        Ok(RunOutcome::Continue)
     }
 }
 

@@ -398,7 +398,7 @@
   .queue-footnote, .required-labels, .route-card { padding-inline: 14px; }
   .ops-table tr > :first-child { padding-inline-start: 14px; }
   .ops-table tr > :last-child { padding-inline-end: 14px; }
-  .agent-tabs .page-heading { align-items: flex-start; flex-wrap: wrap; }
+  .agent-tabs .page-heading, .repositories-view .page-heading { align-items: flex-start; flex-wrap: wrap; }
   .dispatch-page .refresh-controls { gap: 6px; }
   .dispatch-page .refresh-controls button { padding-inline: 8px; }
   .queue-table tr > :first-child { padding-inline-start: 12px; }

@@ -1,4 +1,4 @@
-import { AlertCircle, ArrowRight, GitBranch, Pencil, Plus, Tag, Trash2 } from "lucide-react"
+import { AlertCircle, ArrowRight, BrushCleaning, GitBranch, Pencil, Plus, Tag, Trash2 } from "lucide-react"
 import { useRef, useState } from "react"
 import type { FormEvent, ReactNode } from "react"
 
@@ -44,6 +44,8 @@ export function RepositorySettingsPanel({ snapshot, connected, onReload, onUnaut
   const [pending, setPending] = useState(false)
   const [message, setMessage] = useState("")
   const [error, setError] = useState("")
+  const [cleanupPending, setCleanupPending] = useState(false)
+  const [cleanupError, setCleanupError] = useState("")
   const rowId = useRef(0)
   const [focusRoute, setFocusRoute] = useState<string | null>(null)
   const configuration = lastSave && (!snapshot || Date.parse(lastSave.generated_at) > Date.parse(snapshot.generated_at))
@@ -55,6 +57,23 @@ export function RepositorySettingsPanel({ snapshot, connected, onReload, onUnaut
     .map(([label, repository]) => ({ id: `saved-${label}`, label, repository }))
   const stale = Boolean(draft && draft.version !== settings?.version)
   const canSave = Boolean(settings && (draft || settings.source === "workflow") && !stale && connected)
+  const cleanup = snapshot?.workspace_cleanup
+  const cleaning = cleanupPending || cleanup?.status === "running"
+
+  async function cleanWorktrees() {
+    if (!connected || cleaning) return
+    setCleanupPending(true)
+    setCleanupError("")
+    try {
+      await request("workspaces/cleanup", { method: "POST" })
+      onReload()
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 401) onUnauthorized()
+      else setCleanupError(cause instanceof ApiError ? cause.message : "Could not confirm workspace cleanup.")
+    } finally {
+      setCleanupPending(false)
+    }
+  }
 
   function updateRoutes(next: Route[]) {
     if (!settings) return
@@ -123,9 +142,23 @@ export function RepositorySettingsPanel({ snapshot, connected, onReload, onUnaut
 
   return (
     <>
-      {heading(settings && <Button type="button" className="surface-action" onClick={addRoute} disabled={pending || stale}>
-        <Plus aria-hidden="true" /> Add route
-      </Button>)}
+      {heading(settings && <div className="flex flex-wrap gap-2">
+        <Button type="button" variant="secondary" onClick={() => void cleanWorktrees()} disabled={!connected || cleaning}>
+          {cleaning ? <Spinner aria-hidden="true" /> : <BrushCleaning aria-hidden="true" />}
+          {cleaning ? "Cleaning worktrees…" : "Clean finished worktrees"}
+        </Button>
+        <Button type="button" className="surface-action" onClick={addRoute} disabled={pending || stale}>
+          <Plus aria-hidden="true" /> Add route
+        </Button>
+      </div>)}
+      {(cleanupError || cleanup?.status === "failed") && <Alert variant="destructive" className="mb-4">
+        <AlertCircle aria-hidden="true" />
+        <AlertDescription>{cleanupError || "Could not complete workspace cleanup. Check the worker and Linear connection."}</AlertDescription>
+      </Alert>}
+      <p role="status" className={cleaning || cleanup?.status === "done" ? "mb-4 text-sm text-muted-foreground" : "sr-only"}>
+        {cleaning ? "Checking workspaces against their current Linear states…" :
+          cleanup?.status === "done" ? `Cleaned ${number(cleanup.report.cleaned)} issue workspaces · ${number(cleanup.report.skipped)} skipped · ${number(cleanup.report.failed)} failed` : ""}
+      </p>
       {!settings ? (
         <div className="panel p-6">
           {snapshot

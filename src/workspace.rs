@@ -96,6 +96,53 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    pub fn existing(config: &WorkspaceSettings, issue: &WorkspaceIssue) -> Result<Option<Self>> {
+        let Some(base) = open_root(&config.root, false)? else {
+            return Ok(None);
+        };
+        let Some((root, key, lease_key)) = (match &issue.repository {
+            Some(repository) => routed_root(&base, &issue.id, false)?.map(|root| {
+                (
+                    root,
+                    repository.directory(),
+                    repository_lease_key(&issue.id),
+                )
+            }),
+            None => Some((
+                base.clone(),
+                workspace_key(&issue.identifier),
+                workspace_key(&issue.identifier),
+            )),
+        }) else {
+            return Ok(None);
+        };
+        let lease = Arc::new(workspace_lease(&base, &lease_key)?);
+        let path = root.join(&key);
+        if !ensure_directory(&path, false)? {
+            return Ok(None);
+        }
+        let workspace = Self {
+            path,
+            git_dir: git_dir(&root, &key, config.worktrees, false)?,
+            root,
+            issue_id: issue.id.clone(),
+            identifier: issue.identifier.clone(),
+            repository: issue.repository.clone(),
+            _lease: lease,
+        };
+        workspace.validated_path()?;
+        workspace.worktree_git_dir()?;
+        Ok(Some(workspace))
+    }
+
+    pub fn exists(config: &WorkspaceSettings, issue: &WorkspaceIssue) -> Result<bool> {
+        let Some(base) = open_root(&config.root, false)? else {
+            return Ok(false);
+        };
+        Ok(routed_root(&base, &issue.id, false)?.is_some()
+            || ensure_directory(&base.join(workspace_key(&issue.identifier)), false)?)
+    }
+
     pub async fn prepare(
         config: &WorkspaceSettings,
         issue: &WorkspaceIssue,

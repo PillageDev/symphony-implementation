@@ -62,7 +62,12 @@ export interface RetryingIssue extends IssueSummary {
   due_at: string
   error?: string | null
   expedited?: boolean
+  delivery?: boolean
 }
+
+export type WorkspaceCleanup =
+  | { status: "running" | "failed" }
+  | { status: "done"; report: { cleaned: number; skipped: number; failed: number } }
 
 export interface ActivityEvent {
   at: string
@@ -159,6 +164,7 @@ export interface Snapshot {
   repository_routes?: Record<string, string>
   repository_settings?: RepositorySettings
   run_settings?: RunSettings
+  workspace_cleanup?: WorkspaceCleanup | null
 }
 
 export interface IssueDetails extends Partial<IssueSummary> {

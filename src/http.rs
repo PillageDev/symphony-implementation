@@ -100,6 +100,7 @@ pub async fn bind(
         .route("/{identifier}", get(issue_view))
         .route("/refresh", post(refresh_now))
         .route("/retries/now", post(retry_now))
+        .route("/workspaces/cleanup", post(clean_workspaces))
         .route("/dispatch/pause", put(set_dispatch_pause))
         .route("/dispatch/{identifier}", post(dispatch_issue))
         .route(
@@ -329,6 +330,26 @@ async fn retry_now(State(app): State<AppState>) -> Response {
         StatusCode::SERVICE_UNAVAILABLE,
         "retry_unavailable",
         "Could not confirm retries. Refresh the queue and try again.",
+    )
+}
+
+async fn clean_workspaces(State(app): State<AppState>) -> Response {
+    let (reply, result) = oneshot::channel();
+    if app
+        .dashboard_commands
+        .try_send(DashboardCommand::CleanWorkspaces { reply })
+        .is_ok()
+        && matches!(
+            tokio::time::timeout(Duration::from_secs(8), result).await,
+            Ok(Ok(()))
+        )
+    {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "workspace_cleanup_unavailable",
+        "Could not confirm workspace cleanup. Check the status and try again.",
     )
 }
 

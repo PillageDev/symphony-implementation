@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     env,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{Read, Write},
@@ -10,7 +11,9 @@ use anyhow::{Context, Result, ensure};
 use chrono::{NaiveDate, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::config::{MAX_REPOSITORY_SETTINGS_BYTES, RepositoryRoutes, validate_repository_routes};
+use crate::config::{
+    GitHubRepository, MAX_REPOSITORY_SETTINGS_BYTES, RepositoryRoutes, validate_repository_routes,
+};
 use crate::settings::{MAX_RUN_SETTINGS_BYTES, RunOverrides};
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -122,6 +125,22 @@ impl Ledger {
 
     pub fn save_repository_routes(&self, routes: &RepositoryRoutes) -> Result<()> {
         self.write_json("repositories", routes)
+    }
+
+    pub fn load_deliveries(&self) -> Result<BTreeMap<String, GitHubRepository>> {
+        self.read_bounded_json("deliveries", MAX_REPOSITORY_SETTINGS_BYTES)
+            .map(Option::unwrap_or_default)
+    }
+
+    pub fn save_deliveries(&self, pending: &BTreeMap<String, GitHubRepository>) -> Result<()> {
+        let bytes = serde_json::to_vec(pending)?;
+        ensure!(
+            bytes.len() < MAX_REPOSITORY_SETTINGS_BYTES,
+            "Delivery queue is too large"
+        );
+        self.write_atomic("deliveries", |file| {
+            file.write_all(&bytes).map_err(Into::into)
+        })
     }
 
     pub fn load_run_settings(&self) -> Result<RunOverrides> {

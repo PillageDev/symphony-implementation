@@ -96,12 +96,12 @@ export function AgentSessions({ snapshot, loading, now, onSelect, heading }: {
             <TableHead scope="col" className="text-right">Action</TableHead>
           </TableRow></TableHeader>
           <TableBody>{retrying.map((issue) => {
-            const failure = issue.error ? failed.find((log) => log.issue_identifier === issue.issue_identifier) : undefined
+            const failure = issue.error && !issue.delivery ? failed.find((log) => log.issue_identifier === issue.issue_identifier) : undefined
             return <TableRow key={issue.issue_id}>
               <TableCell><SessionIssue issue={issue} onSelect={onSelect} /></TableCell>
               <TableCell className="mono tone-amber">{issue.expedited ? "Queued" : retryDelay(issue.due_at, now)}</TableCell>
               <TableCell className="mono">{number(issue.attempt)}</TableCell>
-              <TableCell className="reason">{issue.error || "Continuation"}</TableCell>
+              <TableCell className="reason">{issue.error || (issue.delivery ? "Pull request delivery queued" : "Continuation")}</TableCell>
               <TableCell className="text-right">{failure && <Button type="button" variant="secondary" size="sm" aria-haspopup="dialog"
                 aria-label={`View latest failure log for ${issue.issue_identifier}`}
                 onClick={(event) => onSelect(issue.issue_identifier, event.currentTarget, issue.issue_title, issue.issue_url, failure.id)}>

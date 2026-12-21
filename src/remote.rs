@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     agent::AppServer,
     config::{Config, GitHubRepository, Hooks},
+    delivery::{self, Delivery},
     process::{ProcessGroup, random_id},
     session_log::{Diagnostics, Phase, Source, StderrCapture, WorkspaceFailure, WorkspaceStep},
     workspace::{Workspace, WorkspaceIssue, WorkspaceSettings},
@@ -65,6 +66,11 @@ enum Operation {
     Remove {
         issue: WorkspaceIssue,
     },
+    Deliver {
+        issue: WorkspaceIssue,
+        repository: GitHubRepository,
+        title: String,
+    },
     List,
 }
 
@@ -76,6 +82,9 @@ enum Reply {
         git_dir: PathBuf,
     },
     Removed,
+    Delivery {
+        outcome: Delivery,
+    },
     Workspaces {
         issue_ids: Vec<String>,
     },
@@ -262,6 +271,31 @@ impl RemoteWorker {
         {
             Reply::Removed => Ok(()),
             _ => bail!("unexpected remote cleanup reply"),
+        }
+    }
+
+    pub async fn deliver(
+        &self,
+        config: &Config,
+        mut issue: WorkspaceIssue,
+        repository: GitHubRepository,
+        title: String,
+    ) -> Result<Delivery> {
+        issue.repository = Some(repository.clone());
+        match self
+            .oneshot(
+                config,
+                Operation::Deliver {
+                    issue,
+                    repository,
+                    title,
+                },
+                Duration::from_secs(150),
+            )
+            .await?
+        {
+            Reply::Delivery { outcome } => Ok(outcome),
+            _ => bail!("unexpected worker delivery reply"),
         }
     }
 
@@ -475,6 +509,14 @@ pub async fn serve() -> Result<()> {
             };
             write_frame(&mut stdout, &reply).await
         }
+        Operation::Deliver {
+            issue,
+            repository,
+            title,
+        } => {
+            let outcome = delivery::deliver(&settings, &issue, &repository, &title).await;
+            write_frame(&mut stdout, &Reply::Delivery { outcome }).await
+        }
         Operation::Open { issue, app_server } => {
             settings.diagnostics = Some(Diagnostics::remote());
             serve_session(stdin, stdout, &settings, &issue, &app_server).await
@@ -606,12 +648,7 @@ async fn run_app_server(
 }
 
 fn github_repository(value: &str) -> Option<GitHubRepository> {
-    let value = value.trim();
-    let slug = value
-        .strip_prefix("https://github.com/")
-        .or_else(|| value.strip_prefix("git@github.com:"))
-        .unwrap_or(value);
-    GitHubRepository::parse(slug.strip_suffix(".git").unwrap_or(slug))
+    GitHubRepository::from_reference(value)
 }
 
 fn setting(name: &str) -> Result<Option<String>> {
