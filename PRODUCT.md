@@ -74,6 +74,8 @@ When an agent finishes and commits its work, Symphony uses Git and GitHub CLI on
 
 Use **Repositories → Clean finished worktrees** to remove leftover checkouts for terminal Linear issues. The cleanup checks the current tracker state and reports issues it skipped or could not clean.
 
+For Dokploy hosts with SSH access to the worker, install the worker updater with `sudo bash deploy/sync-worker.sh install CONTAINER_ID SSH_IDENTITY_FILE`. It installs a systemd timer on the Dokploy host and starts the first sync. The timer uses the deployed Compose service's healthy container and pinned host key, and verifies the binary before replacing the worker executable. Run `sudo systemctl start symphony-worker-sync.service` for an immediate sync.
+
 ## Brand Commitments
 
 Use the name Symphony. Use direct operational language. Keep distinctions between issues, queued retries, agent sessions, capacity, and token usage clear.
