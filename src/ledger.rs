@@ -11,6 +11,7 @@ use chrono::{NaiveDate, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::config::{MAX_REPOSITORY_SETTINGS_BYTES, RepositoryRoutes, validate_repository_routes};
+use crate::settings::{MAX_RUN_SETTINGS_BYTES, RunOverrides};
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct UsageTotals {
@@ -121,6 +122,23 @@ impl Ledger {
 
     pub fn save_repository_routes(&self, routes: &RepositoryRoutes) -> Result<()> {
         self.write_json("repositories", routes)
+    }
+
+    pub fn load_run_settings(&self) -> Result<RunOverrides> {
+        self.read_bounded_json("run-settings", MAX_RUN_SETTINGS_BYTES)
+            .map(Option::unwrap_or_default)
+            .context("Could not read saved run settings")
+    }
+
+    pub fn save_run_settings(&self, settings: &RunOverrides) -> Result<()> {
+        let serialized = serde_json::to_vec(settings)?;
+        ensure!(
+            serialized.len() < MAX_RUN_SETTINGS_BYTES,
+            "Run settings are too large"
+        );
+        self.write_atomic("run-settings", |file| {
+            file.write_all(&serialized).map_err(Into::into)
+        })
     }
 
     pub(crate) fn load_thread_history<T: DeserializeOwned>(

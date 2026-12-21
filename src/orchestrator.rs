@@ -26,6 +26,7 @@ use crate::{
     ledger::{Ledger, UsageTotals},
     remote::RemoteWorker,
     session_log::{FailureLog, FailureSummary, MAX_FAILURES},
+    settings::{RunOverrides, RunSettings},
     tracker::{Issue, Tracker, TrackerError, contains_state, normalize_name},
     worker::{Monitor, Worker},
     workspace::{Workspace, WorkspaceIssue, WorkspaceSettings},
@@ -53,8 +54,15 @@ pub struct RepositoryUpdate {
     pub reply: oneshot::Sender<Result<Value, RepositoryUpdateError>>,
 }
 
+pub struct RunSettingsUpdate {
+    pub version: String,
+    pub changes: Option<RunOverrides>,
+    pub reply: oneshot::Sender<Result<Value, RunSettingsError>>,
+}
+
 pub enum DashboardCommand {
     Repositories(RepositoryUpdate),
+    RunSettings(RunSettingsUpdate),
     Pause {
         paused: bool,
         reply: oneshot::Sender<()>,
@@ -77,6 +85,12 @@ pub enum DispatchError {
 
 pub enum RepositoryUpdateError {
     Conflict,
+    Storage,
+}
+
+pub enum RunSettingsError {
+    Conflict,
+    Invalid(String),
     Storage,
 }
 
@@ -328,6 +342,8 @@ enum TrackerJob {
 
 pub struct Orchestrator {
     config: Arc<Config>,
+    run_defaults: RunSettings,
+    run_overrides: RunOverrides,
     remote: Option<Arc<RemoteWorker>>,
     tracker: Tracker,
     workflow: PathBuf,
@@ -385,6 +401,13 @@ impl Orchestrator {
             workspace.repositories = routes;
             workspace.dashboard_routes = true;
         }
+        let run_defaults = RunSettings::from_config(&config);
+        let run_overrides = ledger.load_run_settings()?;
+        if !run_overrides.is_empty() {
+            run_defaults
+                .resolve(&run_overrides)?
+                .apply(Arc::make_mut(&mut config))?;
+        }
         let (mut failure_logs, failure_read_only) =
             match ledger.load_session_failures::<VecDeque<FailureLog>>() {
                 Ok(logs) => (logs.unwrap_or_default(), false),
@@ -397,6 +420,8 @@ impl Orchestrator {
         let tracker = Tracker::new(Tracker::client()?, config.clone());
         Ok(Self {
             config,
+            run_defaults,
+            run_overrides,
             remote,
             tracker,
             workflow,
@@ -728,6 +753,10 @@ impl Orchestrator {
         match command {
             DashboardCommand::Repositories(update) if !update.reply.is_closed() => {
                 let result = self.save_repository_routes(&update.version, update.routes);
+                let _ = update.reply.send(result);
+            }
+            DashboardCommand::RunSettings(update) if !update.reply.is_closed() => {
+                let result = self.save_run_settings(&update.version, update.changes);
                 let _ = update.reply.send(result);
             }
             DashboardCommand::Pause { paused, reply } if !reply.is_closed() => {
@@ -1512,17 +1541,19 @@ impl Orchestrator {
                 config.workspace.repositories = self.config.workspace.repositories.clone();
                 config.workspace.dashboard_routes = true;
             }
-            config.validate_dispatch()?;
-            Ok(config)
+            let defaults = RunSettings::from_config(&config);
+            defaults.resolve(&self.run_overrides)?.apply(&mut config)?;
+            Ok((config, defaults))
         });
         self.source = Some(source);
-        let next = match next {
+        let (next, defaults) = match next {
             Ok(config) => config,
             Err(error) => {
                 self.reload_failed(error);
                 return;
             }
         };
+        self.run_defaults = defaults;
         self.apply_config(next);
         self.reload_error = None;
         tracing::info!(revision = self.revision, "Workflow configuration reloaded");
@@ -1594,6 +1625,61 @@ impl Orchestrator {
             "awaiting_routes": config.awaiting_repository_routes(),
             "required_labels": config.tracker.required_labels,
         })
+    }
+
+    fn run_settings_version(&self) -> String {
+        let inputs = json!([self.run_defaults, self.run_overrides]);
+        format!("{:x}", Sha256::digest(inputs.to_string()))
+    }
+
+    fn run_settings(&self) -> Value {
+        json!({
+            "generated_at": Utc::now(),
+            "version": self.run_settings_version(),
+            "values": RunSettings::from_config(&self.config),
+            "active_states": self.config.tracker.active_states,
+            "overridden": self.run_overrides.keys().collect::<Vec<_>>(),
+        })
+    }
+
+    fn save_run_settings(
+        &mut self,
+        version: &str,
+        changes: Option<RunOverrides>,
+    ) -> Result<Value, RunSettingsError> {
+        self.reload();
+        if self.run_settings_version() != version {
+            return Err(RunSettingsError::Conflict);
+        }
+        let (overrides, settings) = match changes {
+            Some(changes) => self
+                .run_defaults
+                .update(self.run_overrides.clone(), changes)
+                .map_err(|error| RunSettingsError::Invalid(error.to_string()))?,
+            None => (RunOverrides::new(), self.run_defaults.clone()),
+        };
+        if self.run_overrides != overrides {
+            let mut next = self.config.as_ref().clone();
+            settings
+                .apply(&mut next)
+                .map_err(|error| RunSettingsError::Invalid(self.redact(error.to_string())))?;
+            let persisted = self.ledger.save_run_settings(&overrides);
+            if persisted.is_ok()
+                || self
+                    .ledger
+                    .load_run_settings()
+                    .is_ok_and(|saved| saved == overrides)
+            {
+                self.run_overrides = overrides;
+                self.apply_config(next);
+                self.publish();
+            }
+            if let Err(error) = persisted {
+                tracing::error!(%error, "Could not persist run settings");
+                return Err(RunSettingsError::Storage);
+            }
+        }
+        Ok(self.run_settings())
     }
 
     fn save_repository_routes(
@@ -1780,6 +1866,7 @@ impl Orchestrator {
             },
             "repository_routes": self.config.workspace.repositories,
             "repository_settings": self.repository_settings(),
+            "run_settings": self.run_settings(),
             "limits": {
                 "max_concurrent_agents": self.config.agent.max_concurrent_agents,
                 "max_total_tokens": self.config.agent.max_total_tokens,

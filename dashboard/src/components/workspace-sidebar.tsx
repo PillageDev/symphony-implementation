@@ -1,4 +1,4 @@
-import { ChartNoAxesCombined, LogOut, MessagesSquare, PanelLeftClose, PanelLeftOpen, SquareTerminal, Workflow, Zap } from "lucide-react"
+import { ChartNoAxesCombined, LogOut, MessagesSquare, PanelLeftClose, PanelLeftOpen, Settings, SquareTerminal, Workflow, Zap } from "lucide-react"
 
 import { number } from "@/format"
 import { Button } from "./ui/button"
@@ -14,6 +14,7 @@ const navigation = [
   { href: "#usage", label: "Usage & limits", icon: ChartNoAxesCombined },
   { href: "#repositories", label: "Repositories", icon: Workflow },
   { href: "#chat", label: "Threads", icon: MessagesSquare },
+  { href: "#settings", label: "Settings", icon: Settings },
 ]
 
 export function WorkspaceSidebar({ hash, running, routes, threads, canSignOut, pending, onSignOut }: {

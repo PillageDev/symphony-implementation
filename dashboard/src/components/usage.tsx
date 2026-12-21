@@ -1,4 +1,4 @@
-import { ChartNoAxesCombined, Terminal } from "lucide-react"
+import { ArrowUpRight, ChartNoAxesCombined, Terminal } from "lucide-react"
 import { useState, type ReactNode } from "react"
 
 import type { Snapshot, UsageHistory } from "@/api"
@@ -96,7 +96,13 @@ export function Usage({ snapshot, onSelect, heading }: {
       </section>
       <div className="usage-budgets">
         <section className="panel usage-card" aria-labelledby="token-budgets">
-          <h2 id="token-budgets">Token budgets</h2>
+          <div className="usage-budget-heading">
+            <h2 id="token-budgets">Token budgets</h2>
+            {snapshot?.run_settings && <a href="#settings"
+              className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground">
+              Edit limits <ArrowUpRight size={13} aria-hidden="true" />
+            </a>}
+          </div>
           <dl>
             <LimitBar label="Daily UTC cap" value={limits?.daily_tokens} limit={limits?.max_daily_tokens} />
             <LimitBar label="Service total" value={snapshot?.codex_totals.total_tokens} limit={limits?.max_total_tokens} />
