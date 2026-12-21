@@ -1,17 +1,16 @@
-import { AlertCircle, GitBranch, Plus, Trash2 } from "lucide-react"
+import { AlertCircle, ArrowRight, GitBranch, Pencil, Plus, Tag, Trash2 } from "lucide-react"
 import { useRef, useState } from "react"
-import type { FormEvent } from "react"
+import type { FormEvent, ReactNode } from "react"
 
 import { ApiError, request } from "@/api"
 import type { RepositoryConfiguration, Snapshot } from "@/api"
+import { number } from "@/format"
 import { Alert, AlertDescription } from "./ui/alert"
 import { Badge } from "./ui/badge"
 import { Button } from "./ui/button"
-import { Card, CardContent, CardFooter, CardHeader } from "./ui/card"
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "./ui/empty"
 import { Field, FieldLabel } from "./ui/field"
 import { Input } from "./ui/input"
-import { Separator } from "./ui/separator"
 import { Skeleton } from "./ui/skeleton"
 import { Spinner } from "./ui/spinner"
 
@@ -33,11 +32,12 @@ function repositoryName(value: string) {
     : input
 }
 
-export function RepositorySettingsPanel({ snapshot, connected, onReload, onUnauthorized }: {
+export function RepositorySettingsPanel({ snapshot, connected, onReload, onUnauthorized, heading }: {
   snapshot: Snapshot | null
   connected: boolean
   onReload: () => void
   onUnauthorized: () => void
+  heading: (action: ReactNode) => ReactNode
 }) {
   const [draft, setDraft] = useState<Draft | null>(null)
   const [lastSave, setLastSave] = useState<RepositoryConfiguration | null>(null)
@@ -45,6 +45,7 @@ export function RepositorySettingsPanel({ snapshot, connected, onReload, onUnaut
   const [message, setMessage] = useState("")
   const [error, setError] = useState("")
   const rowId = useRef(0)
+  const [focusRoute, setFocusRoute] = useState<string | null>(null)
   const configuration = lastSave && (!snapshot || Date.parse(lastSave.generated_at) > Date.parse(snapshot.generated_at))
     ? lastSave
     : snapshot
@@ -63,7 +64,9 @@ export function RepositorySettingsPanel({ snapshot, connected, onReload, onUnaut
   }
 
   function addRoute() {
-    updateRoutes([...routes, { id: `new-${rowId.current++}`, label: "", repository: "" }])
+    const id = `new-${rowId.current++}`
+    setFocusRoute(id)
+    updateRoutes([...routes, { id, label: "", repository: "" }])
   }
 
   function editRoute(id: string, field: "label" | "repository", value: string) {
@@ -110,98 +113,110 @@ export function RepositorySettingsPanel({ snapshot, connected, onReload, onUnaut
     }
   }
 
+  const activeRuns = new Map<string, number>()
+  for (const issue of snapshot?.running ?? []) {
+    if (issue.repository) {
+      const name = issue.repository.toLowerCase()
+      activeRuns.set(name, (activeRuns.get(name) ?? 0) + 1)
+    }
+  }
+
   return (
-    <Card className="panel max-w-4xl" aria-labelledby="repository-routes-title">
-      <CardHeader className="panel-heading flex-wrap justify-between border-b">
-        <div className="min-w-0">
-          <h2 id="repository-routes-title">Repository routes</h2>
-          <p className="mt-1 text-sm text-muted-foreground">Match a Linear label to the GitHub repository an agent should check out.</p>
-        </div>
-        {settings && routes.length > 0 && (
-          <Button type="button" variant="outline" size="sm" onClick={addRoute} disabled={pending || stale}>
-            <Plus aria-hidden="true" /> Add route
-          </Button>
-        )}
-      </CardHeader>
+    <>
+      {heading(settings && <Button type="button" className="surface-action" onClick={addRoute} disabled={pending || stale}>
+        <Plus aria-hidden="true" /> Add route
+      </Button>)}
       {!settings ? (
-        <CardContent className="px-5 py-6">
+        <div className="panel p-6">
           {snapshot
             ? <p className="text-sm text-muted-foreground">Repository settings are unavailable on this service.</p>
-            : <Skeleton className="h-16 w-full" role="status" aria-label="Loading repository settings" />}
-        </CardContent>
+            : <Skeleton className="h-12 w-full" role="status" aria-label="Loading repository settings" />}
+        </div>
       ) : (
-        <form onSubmit={save}>
-          <CardContent className="grid gap-4 px-5 py-4">
-            {settings.required_labels.length > 0 && (
-              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                <span>Issues also require</span>
-                {settings.required_labels.map((label, index) => <Badge key={`${label}-${index}`} variant="outline">{label}</Badge>)}
+        <form className="repository-form" onSubmit={save}>
+          {settings.required_labels.length > 0 && (
+            <div className="panel required-labels">
+              <div>
+                <h2>{settings.required_labels.length === 1 ? "Required Linear label" : "Required Linear labels"}</h2>
+                <p>Issues must include {settings.required_labels.length === 1 ? "this label" : "these labels"} before matching a repository route.</p>
               </div>
-            )}
-            {stale ? (
-              <Alert>
-                <AlertCircle aria-hidden="true" />
-                <AlertDescription>Repository settings changed while you were editing. Load the latest routes to continue.</AlertDescription>
-              </Alert>
-            ) : error && (
-              <Alert variant="destructive">
-                <AlertCircle aria-hidden="true" />
-                <AlertDescription>{error}</AlertDescription>
-              </Alert>
-            )}
-            {routes.length === 0 ? (
-              <Empty className="min-h-52 border bg-muted/35">
-                <EmptyHeader>
-                  <EmptyMedia variant="icon"><GitBranch aria-hidden="true" /></EmptyMedia>
-                  <EmptyTitle>No repository routes</EmptyTitle>
-                  <EmptyDescription>{settings.awaiting_routes ? "Add a route to enable dispatch." : "Add a route to direct issues by label."}</EmptyDescription>
-                </EmptyHeader>
-                <Button type="button" variant="outline" onClick={addRoute} disabled={pending || stale}>
-                  <Plus aria-hidden="true" /> Add route
-                </Button>
-              </Empty>
-            ) : (
-              <div className="grid divide-y rounded-lg border">
-                {routes.map((route, index) => (
-                  <fieldset key={route.id} aria-label={`Repository route ${index + 1}`} disabled={pending || stale}
-                    className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-end gap-3 px-3 py-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_auto]">
-                    <Field className="col-span-full min-w-0 gap-1.5 sm:col-span-1">
+              <div className="label-list">
+                {settings.required_labels.map((label, index) => <Badge key={`${label}-${index}`} variant="secondary" className="mono">{label}</Badge>)}
+              </div>
+            </div>
+          )}
+          {stale ? <Alert>
+            <AlertCircle aria-hidden="true" />
+            <AlertDescription>Repository settings changed while you were editing. Load the latest routes to continue.</AlertDescription>
+          </Alert> : error && <Alert variant="destructive">
+            <AlertCircle aria-hidden="true" />
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>}
+          {routes.length === 0 ? (
+            <Empty className="panel min-h-52">
+              <EmptyHeader>
+                <EmptyMedia variant="icon"><GitBranch aria-hidden="true" /></EmptyMedia>
+                <EmptyTitle>No repository routes</EmptyTitle>
+                <EmptyDescription>{settings.awaiting_routes ? "Add a route to enable dispatch." : "Add a route to direct issues by label."}</EmptyDescription>
+              </EmptyHeader>
+            </Empty>
+          ) : (
+            <div className="route-grid">
+              {routes.map((route, index) => {
+                const count = activeRuns.get(repositoryName(route.repository).toLowerCase()) ?? 0
+                const remove = () => updateRoutes(routes.filter(({ id }) => id !== route.id))
+                return <section className="panel route-card" key={route.id} aria-label={`Repository route ${route.label || index + 1}`}>
+                  {draft ? <fieldset disabled={pending || stale} className="route-fields">
+                    <Field className="min-w-0 gap-1.5">
                       <FieldLabel htmlFor={`route-label-${index}`}>Linear label</FieldLabel>
                       <Input id={`route-label-${index}`} value={route.label} onChange={(event) => editRoute(route.id, "label", event.target.value)}
-                        autoFocus={route.id.startsWith("new-")}
-                        placeholder="repo:api" autoComplete="off" maxLength={200} required />
+                        autoFocus={focusRoute === route.id} placeholder="repo:api" autoComplete="off" maxLength={200} required />
                     </Field>
                     <Field className="min-w-0 gap-1.5">
                       <FieldLabel htmlFor={`route-repository-${index}`}>GitHub repository</FieldLabel>
                       <Input id={`route-repository-${index}`} value={route.repository} onChange={(event) => editRoute(route.id, "repository", event.target.value)}
                         placeholder="owner/repo" autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={170} required />
                     </Field>
-                    <Button type="button" variant="ghost" size="icon" aria-label={`Remove route ${route.label || index + 1}`}
-                      onClick={() => updateRoutes(routes.filter(({ id }) => id !== route.id))}>
+                    <Button type="button" variant="ghost" size="icon" aria-label={`Remove route ${route.label || index + 1}`} onClick={remove}>
                       <Trash2 aria-hidden="true" />
                     </Button>
-                  </fieldset>
-                ))}
-              </div>
-            )}
-          </CardContent>
-          <Separator />
-          <CardFooter className="flex flex-wrap justify-between gap-3 px-5 py-3">
+                  </fieldset> : <div className="route-summary">
+                    <Badge variant="secondary" className="mono"><Tag aria-hidden="true" />{route.label}</Badge>
+                    <ArrowRight size={14} aria-hidden="true" className="shrink-0 text-muted-foreground" />
+                    <h2>{route.repository}</h2>
+                    <div className="route-actions">
+                      <Button type="button" variant="ghost" size="icon" aria-label={`Edit route ${route.label}`} disabled={pending} onClick={() => {
+                        setFocusRoute(route.id)
+                        updateRoutes(routes)
+                      }}><Pencil aria-hidden="true" /></Button>
+                      <Button type="button" variant="ghost" size="icon" aria-label={`Remove route ${route.label}`} disabled={pending} onClick={remove}>
+                        <Trash2 aria-hidden="true" />
+                      </Button>
+                    </div>
+                  </div>}
+                  <p className={`route-caption mono ${count > 0 ? "tone-mint" : "text-muted-foreground"}`}>
+                    {snapshot ? `${number(count)} active ${count === 1 ? "run" : "runs"}` : "Active runs unavailable"}
+                  </p>
+                </section>
+              })}
+            </div>
+          )}
+          <footer className="repository-footer">
             <p className="text-sm text-muted-foreground" role="status">
               {message || (draft ? routes.length === 0 ? "Saving an empty list pauses dispatch." : "Unsaved changes" : settings.source === "workflow" ? "Loaded from workflow configuration." : "")}
             </p>
-            <div className="ml-auto flex flex-wrap gap-2">
+            {(draft || settings.source === "workflow") && <div className="ml-auto flex flex-wrap gap-2">
               {draft && <Button type="button" variant="ghost" onClick={discardDraft} disabled={pending}>
                 {stale ? "Load latest routes" : "Discard changes"}
               </Button>}
-              <Button type="submit" disabled={!canSave || pending}>
+              <Button type="submit" className="surface-action" disabled={!canSave || pending}>
                 {pending && <Spinner aria-hidden="true" />}
                 {pending ? "Saving…" : "Save routes"}
               </Button>
-            </div>
-          </CardFooter>
+            </div>}
+          </footer>
         </form>
       )}
-    </Card>
+    </>
   )
 }
