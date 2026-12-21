@@ -12,8 +12,8 @@ services:
       - seccomp:./deploy/seccomp.json
       - apparmor:${SYMPHONY_APPARMOR_PROFILE:-unconfined}
     pids_limit: ${SYMPHONY_PIDS_LIMIT:-1024}
-    ports:
-      - "127.0.0.1:${SYMPHONY_PORT:-8080}:8080"
+    expose:
+      - "8080"
     environment:
       LINEAR_API_KEY: ${LINEAR_API_KEY:?Set LINEAR_API_KEY}
       LINEAR_PROJECT_SLUG: ${LINEAR_PROJECT_SLUG:-}

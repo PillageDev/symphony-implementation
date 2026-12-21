@@ -1,0 +1,5 @@
+# Local access when starting Symphony with `docker compose up`.
+services:
+  symphony:
+    ports:
+      - "127.0.0.1:${SYMPHONY_PORT:-8080}:8080"
