@@ -1,26 +1,25 @@
-import { Gauge, GitBranch, LayoutDashboard, LogOut, MessageSquare, PanelLeft, Server, Terminal } from "lucide-react"
+import { ChartNoAxesCombined, LogOut, MessagesSquare, PanelLeftClose, PanelLeftOpen, SquareTerminal, Workflow, Zap } from "lucide-react"
 
 import { number } from "@/format"
-import { Brand, StatusBadge } from "./operations"
+import { Button } from "./ui/button"
+import { Brand } from "./operations"
 import {
   Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarHeader,
-  SidebarMenu, SidebarMenuButton, SidebarMenuItem, SidebarSeparator, useSidebar,
+  SidebarMenu, SidebarMenuButton, SidebarMenuItem, useSidebar,
 } from "./ui/sidebar"
 
 const navigation = [
-  { href: "#overview", label: "Dispatch", icon: LayoutDashboard },
-  { href: "#sessions", label: "Agent sessions", icon: Terminal },
-  { href: "#usage", label: "Usage & limits", icon: Gauge },
-  { href: "#repositories", label: "Repositories", icon: GitBranch },
-  { href: "#chat", label: "Operator chat", icon: MessageSquare },
+  { href: "#overview", label: "Dispatch", icon: Zap },
+  { href: "#sessions", label: "Agent sessions", icon: SquareTerminal },
+  { href: "#usage", label: "Usage & limits", icon: ChartNoAxesCombined },
+  { href: "#repositories", label: "Repositories", icon: Workflow },
+  { href: "#chat", label: "Operator chat", icon: MessagesSquare },
 ]
 
-export function WorkspaceSidebar({ hash, running, routes, connectionLabel, connectionTone, canSignOut, pending, onSignOut }: {
+export function WorkspaceSidebar({ hash, running, routes, canSignOut, pending, onSignOut }: {
   hash: string
   running?: number
   routes?: number
-  connectionLabel: string
-  connectionTone: "success" | "warning" | "muted"
   canSignOut: boolean
   pending: boolean
   onSignOut: () => void
@@ -35,6 +34,11 @@ export function WorkspaceSidebar({ hash, running, routes, connectionLabel, conne
     <Sidebar collapsible="icon">
       <SidebarHeader className="workspace-sidebar-header">
         <Brand onNavigate={closeNavigation} />
+        {!isMobile && <Button type="button" variant="ghost" size="icon" className="workspace-toggle"
+          data-sign-out={canSignOut} aria-label={open ? "Collapse navigation" : "Expand navigation"}
+          title={open ? "Collapse navigation" : "Expand navigation"} onClick={toggleSidebar}>
+          {open ? <PanelLeftClose aria-hidden="true" /> : <PanelLeftOpen aria-hidden="true" />}
+        </Button>}
       </SidebarHeader>
       <SidebarContent>
         <SidebarGroup>
@@ -56,28 +60,16 @@ export function WorkspaceSidebar({ hash, running, routes, connectionLabel, conne
           </nav>
         </SidebarGroup>
       </SidebarContent>
-      <SidebarSeparator className="workspace-sidebar-divider" />
-      <SidebarFooter>
-        <div className="workspace-connection">
-          <Server size={15} aria-hidden="true" />
-          <StatusBadge tone={connectionTone}>{connectionLabel}</StatusBadge>
-        </div>
+      {canSignOut && <SidebarFooter className="workspace-sidebar-footer">
         <SidebarMenu>
-          {!isMobile && <SidebarMenuItem>
-            <SidebarMenuButton type="button" aria-label={open ? "Collapse navigation" : "Expand navigation"}
-              tooltip={open ? "Collapse navigation" : "Expand navigation"} onClick={toggleSidebar}>
-              <PanelLeft aria-hidden="true" />
-              <span>Collapse navigation</span>
-            </SidebarMenuButton>
-          </SidebarMenuItem>}
-          {canSignOut && <SidebarMenuItem>
-            <SidebarMenuButton type="button" aria-label="Sign out" tooltip="Sign out" disabled={pending} onClick={onSignOut}>
+          <SidebarMenuItem>
+            <SidebarMenuButton className="workspace-nav-link" type="button" aria-label="Log out" tooltip="Log out" disabled={pending} onClick={onSignOut}>
               <LogOut aria-hidden="true" />
-              <span>Sign out</span>
+              <span>Log out</span>
             </SidebarMenuButton>
-          </SidebarMenuItem>}
+          </SidebarMenuItem>
         </SidebarMenu>
-      </SidebarFooter>
+      </SidebarFooter>}
     </Sidebar>
   )
 }

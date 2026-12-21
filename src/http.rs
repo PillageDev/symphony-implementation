@@ -30,7 +30,9 @@ use tokio::{
 use crate::{
     chat::{Chat, ChatError, ChatRequest, Decision, MAX_CHAT_BODY, Operator},
     config::{MAX_REPOSITORY_SETTINGS_BYTES, validate_repository_routes},
-    orchestrator::{Refresh, RepositoryUpdate, RepositoryUpdateError, Snapshot},
+    orchestrator::{
+        DashboardCommand, DispatchError, Refresh, RepositoryUpdate, RepositoryUpdateError, Snapshot,
+    },
     process::random_id,
 };
 
@@ -42,7 +44,7 @@ const MAX_SESSIONS: usize = 128;
 struct AppState {
     snapshots: watch::Receiver<Arc<Snapshot>>,
     refresh: Arc<Refresh>,
-    repository_updates: mpsc::Sender<RepositoryUpdate>,
+    dashboard_commands: mpsc::Sender<DashboardCommand>,
     assets: PathBuf,
     auth: Arc<Auth>,
     chat: Arc<Chat>,
@@ -58,7 +60,7 @@ pub async fn bind(
     port: u16,
     snapshots: watch::Receiver<Arc<Snapshot>>,
     refresh: Arc<Refresh>,
-    repository_updates: mpsc::Sender<RepositoryUpdate>,
+    dashboard_commands: mpsc::Sender<DashboardCommand>,
     chat: Arc<Chat>,
 ) -> Result<(TcpListener, Router)> {
     let token = env::var("SYMPHONY_DASHBOARD_TOKEN").unwrap_or_default();
@@ -74,7 +76,7 @@ pub async fn bind(
     let state = AppState {
         snapshots,
         refresh,
-        repository_updates,
+        dashboard_commands,
         chat,
         assets: env::var_os("SYMPHONY_DASHBOARD_DIR")
             .map(PathBuf::from)
@@ -88,6 +90,8 @@ pub async fn bind(
         .route("/state", get(state_view))
         .route("/{identifier}", get(issue_view))
         .route("/refresh", post(refresh_now))
+        .route("/dispatch/pause", put(set_dispatch_pause))
+        .route("/dispatch/{identifier}", post(dispatch_issue))
         .route(
             "/chat",
             post(chat_turn).layer(DefaultBodyLimit::max(MAX_CHAT_BODY)),
@@ -207,6 +211,63 @@ async fn refresh_now(State(app): State<AppState>) -> Response {
 }
 
 #[derive(Deserialize)]
+struct DispatchPause {
+    paused: bool,
+}
+
+async fn set_dispatch_pause(
+    State(app): State<AppState>,
+    Json(input): Json<DispatchPause>,
+) -> Response {
+    let (reply, result) = oneshot::channel();
+    if app
+        .dashboard_commands
+        .try_send(DashboardCommand::Pause {
+            paused: input.paused,
+            reply,
+        })
+        .is_ok()
+        && matches!(
+            tokio::time::timeout(Duration::from_secs(8), result).await,
+            Ok(Ok(()))
+        )
+    {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "dispatch_unavailable",
+        "Could not confirm the dispatch state. Refresh and try again.",
+    )
+}
+
+async fn dispatch_issue(
+    State(app): State<AppState>,
+    Path(identifier): Path<String>,
+    Json(()): Json<()>,
+) -> Response {
+    let (reply, result) = oneshot::channel();
+    if app
+        .dashboard_commands
+        .try_send(DashboardCommand::Dispatch { identifier, reply })
+        .is_ok()
+    {
+        match tokio::time::timeout(Duration::from_secs(8), result).await {
+            Ok(Ok(Ok(()))) => return StatusCode::NO_CONTENT.into_response(),
+            Ok(Ok(Err(DispatchError::Conflict(message)))) => {
+                return api_error(StatusCode::CONFLICT, "dispatch_conflict", message);
+            }
+            _ => {}
+        }
+    }
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "dispatch_unavailable",
+        "Could not confirm dispatch. Refresh the queue before trying again.",
+    )
+}
+
+#[derive(Deserialize)]
 struct RepositoryRouteInput {
     label: String,
     repository: String,
@@ -249,12 +310,12 @@ async fn update_repositories(
     };
     let (reply, result) = oneshot::channel();
     if app
-        .repository_updates
-        .try_send(RepositoryUpdate {
+        .dashboard_commands
+        .try_send(DashboardCommand::Repositories(RepositoryUpdate {
             version: request.version,
             routes,
             reply,
-        })
+        }))
         .is_err()
     {
         return api_error(
