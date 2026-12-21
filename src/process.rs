@@ -1,7 +1,8 @@
 use std::{
     env,
+    fmt::Write as _,
     fs::File,
-    io,
+    io::{self, Read},
     ops::{Deref, DerefMut},
     os::fd::AsRawFd,
     path::Path,
@@ -108,4 +109,14 @@ pub fn sync_directory(path: &Path) -> io::Result<()> {
             return Err(error);
         }
     }
+}
+
+pub fn random_id() -> io::Result<String> {
+    let mut bytes = [0u8; 32];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let mut result = String::with_capacity(64);
+    for byte in bytes {
+        let _ = write!(result, "{byte:02x}");
+    }
+    Ok(result)
 }

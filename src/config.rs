@@ -82,9 +82,17 @@ impl WorkspaceConfig {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize)]
-#[serde(transparent)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct GitHubRepository(String);
+
+impl TryFrom<String> for GitHubRepository {
+    type Error = &'static str;
+
+    fn try_from(slug: String) -> std::result::Result<Self, Self::Error> {
+        Self::parse(&slug).ok_or("invalid GitHub repository")
+    }
+}
 
 impl GitHubRepository {
     pub fn parse(slug: &str) -> Option<Self> {
@@ -118,7 +126,7 @@ impl GitHubRepository {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Hooks {
     pub after_create: Option<String>,
@@ -179,6 +187,8 @@ pub struct Codex {
     pub stall_timeout_ms: i64,
     #[serde(skip)]
     pub base_url: Option<String>,
+    #[serde(skip)]
+    pub model: Option<String>,
 }
 
 impl Default for Codex {
@@ -192,6 +202,7 @@ impl Default for Codex {
             read_timeout_ms: 5_000,
             stall_timeout_ms: 300_000,
             base_url: None,
+            model: None,
         }
     }
 }
@@ -264,6 +275,7 @@ impl Config {
             .map_err(|error| yaml_error("invalid workflow setting", &error))?;
         let mut codex = raw.codex;
         codex.base_url = ai_base_url()?;
+        codex.model = optional_codex_model(env::var_os("SYMPHONY_CODEX_MODEL"))?;
         if !explicit_turn_sandbox && codex.thread_sandbox == "workspace-write" {
             codex.turn_sandbox_policy = Some(json!({
                 "type": "workspaceWrite",
@@ -641,6 +653,19 @@ fn ai_base_url() -> Result<Option<String>> {
         "OPENAI_BASE_URL must be an HTTP(S) URL without credentials, query or fragment"
     );
     Ok(Some(url.as_str().trim_end_matches('/').to_owned()))
+}
+
+fn optional_codex_model(value: Option<std::ffi::OsString>) -> Result<Option<String>> {
+    let Some(value) = value else { return Ok(None) };
+    let value = value
+        .to_str()
+        .context("SYMPHONY_CODEX_MODEL must be valid UTF-8")?
+        .trim();
+    ensure!(
+        value.len() <= 200 && !value.chars().any(char::is_control),
+        "SYMPHONY_CODEX_MODEL must be a model identifier of at most 200 bytes"
+    );
+    Ok((!value.is_empty()).then(|| value.to_owned()))
 }
 
 fn expand_sections(mapping: &mut Mapping) -> Result<()> {

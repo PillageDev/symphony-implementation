@@ -1,9 +1,10 @@
 use crate::{
-    config::{Config, GitHubRepository},
+    config::{Config, GitHubRepository, Hooks},
     process::{ProcessGroup, shell, sync_directory},
     tracker::Issue,
 };
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
@@ -21,12 +22,57 @@ use tokio_util::sync::CancellationToken;
 
 const LOCK_DIRECTORY: &str = "+symphony-locks";
 const REPOSITORY_DIRECTORY: &str = "+symphony-repositories";
+const GIT_DIRECTORY: &str = "+git";
 const CLONE_REPOSITORY: &str = r#"
 set -eu
 GIT_TERMINAL_PROMPT=0 git -c protocol.allow=never -c protocol.https.allow=always \
   -c http.followRedirects=false clone -- "$SYMPHONY_REPOSITORY" .
 printf '%s\n' '/.symphony-tmp/' >> .git/info/exclude
 "#;
+const CREATE_WORKTREE: &str = r#"
+set -eu
+git -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false \
+  clone --bare -- "$SYMPHONY_REPOSITORY" "$SYMPHONY_WORKTREE_GIT_DIR"
+git -C "$SYMPHONY_WORKTREE_GIT_DIR" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+mkdir -p "$SYMPHONY_WORKTREE_GIT_DIR/info"
+printf '\n%s\n' '/.symphony-tmp/' >> "$SYMPHONY_WORKTREE_GIT_DIR/info/exclude"
+git -C "$SYMPHONY_WORKTREE_GIT_DIR" worktree add --detach -- "$PWD" HEAD
+"#;
+
+#[derive(Serialize, Deserialize)]
+pub struct WorkspaceIssue {
+    pub id: String,
+    pub identifier: String,
+    pub repository: Option<GitHubRepository>,
+}
+
+impl From<&Issue> for WorkspaceIssue {
+    fn from(issue: &Issue) -> Self {
+        Self {
+            id: issue.id.clone(),
+            identifier: issue.identifier.clone(),
+            repository: issue.repository.clone(),
+        }
+    }
+}
+
+pub struct WorkspaceSettings {
+    pub root: PathBuf,
+    pub hooks: Hooks,
+    pub secret_env: Vec<String>,
+    pub worktrees: bool,
+}
+
+impl WorkspaceSettings {
+    pub fn local(config: &Config) -> Self {
+        Self {
+            root: config.workspace.root.clone(),
+            hooks: config.hooks.clone(),
+            secret_env: config.tracker.secret_env.clone(),
+            worktrees: false,
+        }
+    }
+}
 
 pub struct Workspace {
     pub path: PathBuf,
@@ -34,18 +80,18 @@ pub struct Workspace {
     issue_id: String,
     identifier: String,
     repository: Option<GitHubRepository>,
+    git_dir: Option<PathBuf>,
     _lease: Arc<File>,
 }
 
 impl Workspace {
     pub async fn prepare(
-        config: &Config,
-        issue: &Issue,
+        config: &WorkspaceSettings,
+        issue: &WorkspaceIssue,
         cancel: &CancellationToken,
     ) -> Result<Self> {
         ensure!(!cancel.is_cancelled(), "workspace_cancelled");
-        let base =
-            open_root(&config.workspace.root, true)?.context("workspace root was not created")?;
+        let base = open_root(&config.root, true)?.context("workspace root was not created")?;
         let issue_key = workspace_key(&issue.identifier);
         let lease_key = if issue.repository.is_some() {
             repository_lease_key(&issue.id)
@@ -61,6 +107,7 @@ impl Workspace {
             None => (base, issue_key),
         };
         let path = root.join(&key);
+        let git_dir = git_dir(&root, &key, config.worktrees, true)?;
         let marker = pending_marker(&root, &key)?;
         let incomplete = match fs::symlink_metadata(&marker) {
             Ok(metadata) => {
@@ -96,6 +143,9 @@ impl Workspace {
                     .sync_all()?;
                 sync_parent(&marker)?;
             }
+            if let Some(git_dir) = &git_dir {
+                delete_owned_directory(git_dir)?;
+            }
             DirBuilder::new()
                 .mode(0o700)
                 .create(&path)
@@ -108,15 +158,19 @@ impl Workspace {
             issue_id: issue.id.clone(),
             identifier: issue.identifier.clone(),
             repository: issue.repository.clone(),
+            git_dir,
             _lease: lease,
         };
         workspace.validated_path()?;
         if created {
             let result = async {
                 if workspace.repository.is_some() {
-                    workspace
-                        .hook(config, "repository_clone", Some(CLONE_REPOSITORY), cancel)
-                        .await?;
+                    let (name, script) = if workspace.git_dir.is_some() {
+                        ("repository_worktree", CREATE_WORKTREE)
+                    } else {
+                        ("repository_clone", CLONE_REPOSITORY)
+                    };
+                    workspace.hook(config, name, Some(script), cancel).await?;
                 }
                 workspace
                     .hook(
@@ -127,6 +181,7 @@ impl Workspace {
                     )
                     .await?;
                 workspace.validated_path()?;
+                workspace.worktree_git_dir()?;
                 Ok(())
             }
             .await;
@@ -144,7 +199,22 @@ impl Workspace {
             fs::remove_file(&marker).context("cannot finalize workspace initialization")?;
             sync_parent(&marker)?;
         }
+        workspace.worktree_git_dir()?;
         Ok(workspace)
+    }
+
+    pub fn worktree_git_dir(&self) -> Result<Option<&Path>> {
+        let Some(path) = self.git_dir.as_deref() else {
+            return Ok(None);
+        };
+        let parent = path.parent().context("invalid worktree Git directory")?;
+        safe_directory(parent).context("unsafe worktree Git area")?;
+        safe_directory(path).context("unsafe worktree Git directory")?;
+        ensure!(
+            fs::canonicalize(path)? == path,
+            "worktree Git directory escaped its expected path"
+        );
+        Ok(Some(path))
     }
 
     pub fn validated_path(&self) -> Result<PathBuf> {
@@ -173,7 +243,11 @@ impl Workspace {
         Ok(path)
     }
 
-    pub async fn before_run(&self, config: &Config, cancel: &CancellationToken) -> Result<()> {
+    pub async fn before_run(
+        &self,
+        config: &WorkspaceSettings,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         self.hook(
             config,
             "before_run",
@@ -185,7 +259,7 @@ impl Workspace {
         Ok(())
     }
 
-    pub async fn after_run(&self, config: &Config) {
+    pub async fn after_run(&self, config: &WorkspaceSettings) {
         let _ = self
             .hook(
                 config,
@@ -196,8 +270,8 @@ impl Workspace {
             .await;
     }
 
-    pub fn routed_issue_ids(config: &Config) -> Result<Vec<String>> {
-        let Some(base) = open_root(&config.workspace.root, false)? else {
+    pub fn routed_issue_ids(config: &WorkspaceSettings) -> Result<Vec<String>> {
+        let Some(base) = open_root(&config.root, false)? else {
             return Ok(Vec::new());
         };
         let directory = base.join(REPOSITORY_DIRECTORY);
@@ -217,8 +291,8 @@ impl Workspace {
         Ok(ids)
     }
 
-    pub async fn remove(config: &Config, issue: &Issue) -> Result<()> {
-        let Some(base) = open_root(&config.workspace.root, false)? else {
+    pub async fn remove(config: &WorkspaceSettings, issue: &WorkspaceIssue) -> Result<()> {
+        let Some(base) = open_root(&config.root, false)? else {
             return Ok(());
         };
         let key = workspace_key(&issue.identifier);
@@ -232,7 +306,7 @@ impl Workspace {
                         .into_string()
                         .ok()
                         .context("invalid repository workspace directory")?;
-                    if key == LOCK_DIRECTORY {
+                    if key == LOCK_DIRECTORY || key == GIT_DIRECTORY {
                         continue;
                     }
                     let repository = GitHubRepository::parse(&key.replace('+', "/"))
@@ -244,6 +318,9 @@ impl Workspace {
                 let markers = root.join(LOCK_DIRECTORY);
                 if ensure_directory(&markers, false)? {
                     fs::remove_dir_all(&markers)?;
+                }
+                if config.worktrees {
+                    delete_owned_directory(&root.join(GIT_DIRECTORY))?;
                 }
                 fs::remove_dir(&root)?;
                 sync_parent(&root)?;
@@ -260,8 +337,8 @@ impl Workspace {
     }
 
     async fn remove_at(
-        config: &Config,
-        issue: &Issue,
+        config: &WorkspaceSettings,
+        issue: &WorkspaceIssue,
         root: &Path,
         key: &str,
         repository: Option<GitHubRepository>,
@@ -280,6 +357,7 @@ impl Workspace {
             issue_id: issue.id.clone(),
             identifier: issue.identifier.clone(),
             repository,
+            git_dir: git_dir(root, key, config.worktrees, false)?,
         };
         let _ = workspace
             .hook(
@@ -300,21 +378,26 @@ impl Workspace {
 
     fn delete_directory(&self) -> Result<()> {
         match self.validated_path() {
-            Ok(path) => fs::remove_dir_all(path).context("cannot delete issue workspace"),
+            Ok(path) => fs::remove_dir_all(path).context("cannot delete issue workspace")?,
             Err(error)
                 if error
                     .downcast_ref::<io::Error>()
                     .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
             {
-                Ok(())
+                // A previous cleanup may already have removed the checkout.
             }
-            Err(error) => Err(error),
+            Err(error) => return Err(error),
         }
+        if let Some(path) = &self.git_dir {
+            safe_directory(path.parent().context("invalid worktree Git directory")?)?;
+            delete_owned_directory(path)?;
+        }
+        Ok(())
     }
 
     async fn hook(
         &self,
-        config: &Config,
+        config: &WorkspaceSettings,
         name: &'static str,
         script: Option<&str>,
         cancel: &CancellationToken,
@@ -343,18 +426,20 @@ impl Workspace {
 
     async fn run_hook(
         &self,
-        config: &Config,
+        config: &WorkspaceSettings,
         script: &str,
         cancel: &CancellationToken,
     ) -> Result<()> {
         ensure!(!cancel.is_cancelled(), "workspace hook cancelled");
         let path = self.validated_path()?;
-        let mut command = shell(&path, script, &config.tracker.secret_env);
+        let mut command = shell(&path, script, &config.secret_env);
         command
             .env_remove("OPENAI_API_KEY")
             .env_remove("CODEX_API_KEY");
+        if let Some(git_dir) = &self.git_dir {
+            command.env("SYMPHONY_WORKTREE_GIT_DIR", git_dir);
+        }
         if !config
-            .tracker
             .secret_env
             .iter()
             .any(|name| name == "SYMPHONY_REPOSITORY")
@@ -389,6 +474,21 @@ impl Workspace {
         ensure!(status.success(), "workspace hook exited with {status}");
         Ok(())
     }
+}
+
+fn git_dir(root: &Path, key: &str, worktrees: bool, create: bool) -> Result<Option<PathBuf>> {
+    if !worktrees {
+        return Ok(None);
+    }
+    let parent = root.join(GIT_DIRECTORY);
+    Ok(ensure_directory(&parent, create)?.then(|| parent.join(key)))
+}
+
+fn delete_owned_directory(path: &Path) -> Result<()> {
+    if ensure_directory(path, false)? {
+        fs::remove_dir_all(path).context("cannot delete worktree Git storage")?;
+    }
+    Ok(())
 }
 
 fn routed_root(base: &Path, issue_id: &str, create: bool) -> Result<Option<PathBuf>> {

@@ -39,6 +39,37 @@ Chat uses the service's `CODEX_API_KEY` or `OPENAI_API_KEY` and optional `OPENAI
 
 Live Linear reads use `LINEAR_API_KEY` and respect `LINEAR_PROJECT_SLUG` for issue and project access. Give the key issue write or comment permissions for the actions operators should be able to approve. Chat sends the question and relevant Symphony and Linear data to the configured model. Conversation history stays in the current dashboard tab.
 
+## Run coding sessions
+
+Set `SYMPHONY_CODEX_MODEL` to the model ID used by new coding sessions. An empty value uses the Codex configuration on the machine running the session. `SYMPHONY_CHAT_MODEL` selects the dashboard chat model independently.
+
+### Run coding sessions on another machine
+
+The Dokploy service keeps Linear polling, scheduling, and the dashboard. When a remote worker is configured, it opens an SSH connection for the job. The worker runs Git, workflow hooks, Codex, and development commands on the VPS. Failed worker connections surface as failed attempts and follow the existing retry policy.
+
+1. On the VPS, install Git, Bash, the Codex CLI, and the Symphony binary built from the same revision as the controller. Build Symphony with `cargo build --locked --release` and install `target/release/symphony` at `/usr/local/bin/symphony`, or set the executable path below. [Codex CLI installation](https://learn.chatgpt.com/docs/quickstart#codex-cli)
+2. Use a dedicated unprivileged worker account. Create a private workspace directory owned by that account and configure its Git credentials for any private repositories. Use a separate SSH key for the controller. Its SSH client runs noninteractively, so use a key that can be loaded without a passphrase. Add the public key to the worker account's `authorized_keys`.
+
+   ```text
+   restrict,command="/usr/local/bin/symphony worker-stdio" ssh-ed25519 <public-key>
+   ```
+
+3. Add these values in Dokploy's **Symphony → Environment** and redeploy. Use the verified host key from the VPS. Put the SSH private key and known-hosts entry in single quotes to preserve literal values and multiline keys in the Compose environment file.
+
+   ```dotenv
+   SYMPHONY_CODEX_MODEL=gpt-5.4-mini
+   SYMPHONY_REMOTE_SSH=symphony@dev.example.com
+   SYMPHONY_REMOTE_SSH_PORT=22
+   SYMPHONY_REMOTE_WORKSPACE_ROOT=/home/symphony/workspaces
+   SYMPHONY_REMOTE_EXECUTABLE=/usr/local/bin/symphony
+   SYMPHONY_REMOTE_SSH_KEY='<private key, including its header and footer>'
+   SYMPHONY_REMOTE_SSH_KNOWN_HOSTS='dev.example.com ssh-ed25519 <verified host public key>'
+   ```
+
+   The port and executable default to `22` and `/usr/local/bin/symphony`. For a custom port, use `[host]:port` in the known-hosts entry. The VPS needs network access to the configured model endpoint. Symphony passes its configured Codex key to the remote app server over SSH for model authentication. The SSH key, Linear key, and dashboard token stay on the controller.
+
+Remote mode uses the dashboard's GitHub repository routes, with a GitHub `SYMPHONY_REPOSITORY` as the fallback for single-project setups. Each issue gets a detached Git worktree backed by a private bare clone. Retries reuse that worktree. When Linear moves the issue to a terminal state, Symphony removes the worktree and its backing clone. Push or otherwise preserve the changes you need before moving an issue to a terminal state.
+
 ## Brand Commitments
 
 Use the name Symphony. Use direct operational language. Keep distinctions between issues, queued retries, agent sessions, capacity, and token usage clear.
