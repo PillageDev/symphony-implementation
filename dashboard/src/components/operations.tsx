@@ -1,11 +1,11 @@
 import {
-  Activity, AlertTriangle, AudioLines, ChevronDown, ChevronRight, CircleDot,
-  ExternalLink, Gauge, GitBranch, Hourglass, Layers3, Radio, Terminal,
+  Activity, AlertTriangle, ChevronDown, CircleDot,
+  ExternalLink, GitBranch, Layers3, Radio,
 } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
 import type { ReactNode } from "react"
 import type { ActivityEvent, Snapshot } from "@/api"
-import { age, duration, eventLabel, number, retryDelay, time } from "@/format"
+import { duration, eventLabel, number, time } from "@/format"
 import { Alert, AlertDescription } from "./ui/alert"
 import { Badge } from "./ui/badge"
 import { Button } from "./ui/button"
@@ -16,14 +16,16 @@ import { Item, ItemContent, ItemDescription, ItemMedia, ItemTitle } from "./ui/i
 import { Progress } from "./ui/progress"
 import { ScrollArea } from "./ui/scroll-area"
 import { Separator } from "./ui/separator"
-import { Skeleton } from "./ui/skeleton"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./ui/table"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs"
 
 export function Brand({ onNavigate }: { onNavigate?: () => void }) {
   return (
     <a className="brand" href="#overview" onClick={onNavigate} aria-label="Symphony dispatch">
-      <span className="brand-mark"><AudioLines size={20} /></span>
+      <span className="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" width="20" height="20">
+          <path d="M12 3 20 7.5v9L12 21l-8-4.5v-9L12 3Z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
+          <circle cx="12" cy="12" r="2" fill="currentColor" />
+        </svg>
+      </span>
       <span className="brand-name">Symphony</span>
     </a>
   )
@@ -125,97 +127,7 @@ export function Empty({ icon: Icon, title, detail }: { icon: LucideIcon; title: 
   )
 }
 
-type SelectIssue = (identifier: string, source: HTMLElement, title?: string, url?: string | null) => void
-
-function IssueButton({ identifier, title, url, repository, onSelect }: {
-  identifier: string
-  title?: string
-  url?: string | null
-  repository?: string | null
-  onSelect: SelectIssue
-}) {
-  return (
-    <Button
-      type="button" variant="ghost" className="issue-button" aria-haspopup="dialog"
-      onClick={(event) => onSelect(identifier, event.currentTarget, title, url)}
-    >
-      <span className="issue-button-content">
-        <strong>{identifier}</strong>
-        {title && <span>{title}</span>}
-        {repository && <small className="block text-xs text-muted-foreground">{repository}</small>}
-      </span>
-      <ChevronRight size={15} aria-hidden="true" />
-    </Button>
-  )
-}
-
-export function IssueSessions({ snapshot, loading, now, onSelect }: {
-  snapshot: Snapshot | null
-  loading: boolean
-  now: number
-  onSelect: SelectIssue
-}) {
-  return (
-    <Card id="sessions" role="region" className="panel sessions-panel" aria-labelledby="sessions-title">
-      <header className="panel-heading">
-        <span className="metric-icon"><Terminal size={18} /></span>
-        <h2 id="sessions-title">Agent sessions</h2>
-      </header>
-      <Tabs defaultValue="running" className="session-tabs">
-        <TabsList variant="line" aria-label="Session state">
-          <TabsTrigger value="running">Running <span>{number(snapshot?.counts.running)}</span></TabsTrigger>
-          <TabsTrigger value="retrying">Retry queue <span>{number(snapshot?.counts.retrying)}</span></TabsTrigger>
-        </TabsList>
-        <TabsContent value="running">
-          {!!snapshot?.running.length ? (
-            <Table aria-label="Running agent sessions" className="session-table">
-              <TableHeader><TableRow><TableHead scope="col">Issue</TableHead><TableHead scope="col">State</TableHead><TableHead scope="col">Elapsed</TableHead><TableHead scope="col">Tokens</TableHead></TableRow></TableHeader>
-              <TableBody>
-                {snapshot.running.map((issue) => (
-                  <TableRow key={issue.issue_id}>
-                    <TableCell><IssueButton identifier={issue.issue_identifier} title={issue.issue_title} url={issue.issue_url} repository={issue.repository} onSelect={onSelect} /></TableCell>
-                    <TableCell><span className="session-state">{issue.state}</span></TableCell>
-                    <TableCell>{age(issue.started_at, now)}</TableCell>
-                    <TableCell title={number(issue.tokens.total_tokens)}>{number(issue.tokens.total_tokens, true)}</TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          ) : <SessionEmpty loading={loading} snapshot={snapshot} retrying={false} />}
-        </TabsContent>
-        <TabsContent value="retrying">
-          {!!snapshot?.retrying.length ? (
-            <Table aria-label="Issues queued for retry" className="session-table">
-              <TableHeader><TableRow><TableHead scope="col">Issue</TableHead><TableHead scope="col">Next retry</TableHead><TableHead scope="col">Attempt</TableHead><TableHead scope="col">Reason</TableHead></TableRow></TableHeader>
-              <TableBody>
-                {snapshot.retrying.map((issue) => (
-                  <TableRow key={issue.issue_id}>
-                    <TableCell><IssueButton identifier={issue.issue_identifier} title={issue.issue_title} url={issue.issue_url} repository={issue.repository} onSelect={onSelect} /></TableCell>
-                    <TableCell>{retryDelay(issue.due_at, now)}</TableCell>
-                    <TableCell>{number(issue.attempt)}</TableCell>
-                    <TableCell><span className="reason">{issue.error || "Continuation"}</span></TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          ) : <SessionEmpty loading={loading} snapshot={snapshot} retrying />}
-        </TabsContent>
-      </Tabs>
-    </Card>
-  )
-}
-
-function SessionEmpty({ loading, snapshot, retrying }: { loading: boolean; snapshot: Snapshot | null; retrying: boolean }) {
-  if (loading) return (
-    <div className="loading-list" role="status" aria-label="Loading agent sessions">
-      <Skeleton className="h-8 w-full" /><Skeleton className="h-8 w-full" /><Skeleton className="h-8 w-full" />
-    </div>
-  )
-  if (!snapshot) return <Empty icon={Terminal} title="Sessions unavailable" detail="Session data will appear when the service reconnects." />
-  return retrying
-    ? <Empty icon={Hourglass} title="The retry queue is clear" detail="Issues waiting to continue reappear here." />
-    : <Empty icon={Terminal} title="No agents running" detail="Eligible issues will appear here when Symphony dispatches them." />
-}
+export type SelectIssue = (identifier: string, source: HTMLElement, title?: string, url?: string | null) => void
 
 export function ActivityList({ events, onSelect }: { events: ActivityEvent[]; onSelect?: SelectIssue }) {
   const ordered = [...events].sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
@@ -260,8 +172,8 @@ export function ActivityPanel({ snapshot, onSelect }: { snapshot: Snapshot | nul
   )
 }
 
-function UtilizationBar({ label, used, limit, valueText }: { label: string; used: number; limit: number; valueText?: string }) {
-  const percent = limit > 0 ? used / limit * 100 : 100
+export function UtilizationBar({ label, used, limit, valueText }: { label: string; used: number; limit: number; valueText?: string }) {
+  const percent = limit > 0 ? used / limit * 100 : used > 0 ? 100 : 0
   return (
     <Progress
       className="utilization-bar"
@@ -273,7 +185,7 @@ function UtilizationBar({ label, used, limit, valueText }: { label: string; used
   )
 }
 
-function LimitBar({ label, value, limit }: { label: string; value?: number | null; limit?: number | null }) {
+export function LimitBar({ label, value, limit }: { label: string; value?: number | null; limit?: number | null }) {
   return (
     <div className="limit-row">
       <div><dt>{label}</dt><dd>{number(value)} {limit != null && <span>/ {number(limit)}</span>}</dd></div>
@@ -284,7 +196,7 @@ function LimitBar({ label, value, limit }: { label: string; value?: number | nul
   )
 }
 
-function RateLimits({ payload }: { payload: unknown }) {
+export function RateLimits({ payload }: { payload: unknown }) {
   if (payload == null) return <p className="usage-empty">Rate limit data appears after Codex reports usage.</p>
 
   const raw = JSON.stringify(payload, null, 2)
@@ -323,26 +235,6 @@ function RateLimits({ payload }: { payload: unknown }) {
         <CollapsibleContent><pre>{raw}</pre></CollapsibleContent>
       </Collapsible>
     </>
-  )
-}
-
-export function UsagePanel({ snapshot }: { snapshot: Snapshot | null }) {
-  const limits = snapshot?.limits
-  return (
-    <Card id="usage" role="region" className="panel usage-panel" aria-labelledby="usage-title">
-      <header className="panel-heading"><span className="metric-icon"><Gauge size={18} /></span><h2 id="usage-title">Usage &amp; limits</h2></header>
-      <div className="usage-columns">
-        <div>
-          <h3>Token budgets</h3>
-          <dl>
-            <LimitBar label="Current service run" value={snapshot?.codex_totals.total_tokens} limit={limits?.max_total_tokens} />
-            <LimitBar label={limits?.budget_day ? `Daily usage (${limits.budget_day}, UTC)` : "Daily usage (UTC)"} value={limits?.daily_tokens} limit={limits?.max_daily_tokens} />
-            <div className="limit-row"><div><dt>Per-issue run cap</dt><dd>{limits ? limits.max_tokens_per_run == null ? "No cap configured" : number(limits.max_tokens_per_run) : "—"}</dd></div></div>
-          </dl>
-        </div>
-        <div><h3>Provider rate limits</h3><RateLimits payload={snapshot?.rate_limits} /></div>
-      </div>
-    </Card>
   )
 }
 

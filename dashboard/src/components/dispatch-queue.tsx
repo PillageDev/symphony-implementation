@@ -1,142 +1,130 @@
-import { ArrowUpRight, GitBranch, ListOrdered, Radio } from "lucide-react"
+import { ChevronRight, GitBranch, ListOrdered } from "lucide-react"
+import { useState } from "react"
 
-import { safeLink, type DispatchQueueSnapshot, type Snapshot } from "@/api"
-import { number, time } from "@/format"
+import type { Snapshot } from "@/api"
+import { number, retryDelay, time } from "@/format"
+import { Empty, StatusBadge, UtilizationBar, type SelectIssue } from "./operations"
 import { Alert, AlertDescription } from "./ui/alert"
-import { Badge } from "./ui/badge"
-import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "./ui/empty"
-import { Card, CardHeader } from "./ui/card"
+import { Button } from "./ui/button"
 import { Skeleton } from "./ui/skeleton"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./ui/table"
 
 const priorities: Record<number, string> = { 1: "Urgent", 2: "High", 3: "Normal", 4: "Low" }
 
-function queueIsStale(queue: DispatchQueueSnapshot | null | undefined, reachable: boolean) {
-  return Boolean(queue && (queue.stale || !reachable))
-}
-
-export function QueueSummary({ snapshot, reachable }: { snapshot: Snapshot | null; reachable: boolean }) {
+export function QueueSummary({ snapshot, reachable, now }: {
+  snapshot: Snapshot | null
+  reachable: boolean
+  now: number
+}) {
   const queue = snapshot?.dispatch_queue
+  const running = snapshot?.counts.running
+  const capacity = snapshot?.limits?.max_concurrent_agents
+  const nextRetry = snapshot?.retrying[0]
   const flow = snapshot?.run_flow
-  const window = flow && (flow.window_seconds >= 3600 ? "Past hour" : "Since startup")
   return (
-    <Card className="panel queue-summary-panel" role="region" aria-label="Queue summary">
-      <dl className="queue-summary">
-        <div>
-          <dt>Dispatch candidates</dt>
-          <dd>{number(queue?.count)}</dd>
-          <dd>{queue ? queueIsStale(queue, reachable) ? "Last known queue" : "Eligible at last sync" : "Awaiting tracker sync"}</dd>
-        </div>
-        <div>
-          <dt>Running</dt>
-          <dd>{number(snapshot?.counts.running)}</dd>
-          <dd>{snapshot?.limits ? `of ${number(snapshot.limits.max_concurrent_agents)} slots` : "Agent sessions"}</dd>
-        </div>
-        <div>
-          <dt>Retry queue</dt>
-          <dd>{number(snapshot?.counts.retrying)}</dd>
-          <dd>Waiting to resume</dd>
-        </div>
-        <div>
-          <dt>Runs started</dt>
-          <dd>{number(flow?.started)}</dd>
-          <dd>{flow ? `${window} · ${number(flow.ended)} ended` : "Awaiting scheduler data"}</dd>
-        </div>
-      </dl>
-    </Card>
+    <dl className="queue-summary" aria-label="Dispatch summary">
+      <div className="panel queue-metric">
+        <dt>Active slots</dt>
+        <dd><strong>{number(running)}</strong>{capacity != null && <span> / {number(capacity)}</span>}</dd>
+        {running != null && capacity != null
+          ? <dd><UtilizationBar label="Active slots" used={running} limit={capacity} /></dd>
+          : <dd className="metric-caption">Awaiting scheduler data</dd>}
+      </div>
+      <div className="panel queue-metric">
+        <dt>Up next</dt>
+        <dd><strong>{number(queue?.count)}</strong><span> eligible issues</span></dd>
+        <dd className="metric-caption">{queue ? queue.stale || !reachable ? "Last known queue" : "Ranked by priority and age" : "Awaiting tracker sync"}</dd>
+      </div>
+      <div className="panel queue-metric">
+        <dt>Retry queue</dt>
+        <dd><strong>{number(snapshot?.counts.retrying)}</strong>{nextRetry && <span className="next-retry">{retryDelay(nextRetry.due_at, now)}</span>}</dd>
+        <dd className="metric-caption">{flow ? `${number(flow.started)} started · ${number(flow.ended)} ended · ${flow.window_seconds >= 3600 ? "past hour" : "since startup"}` : "Runs waiting to resume"}</dd>
+      </div>
+    </dl>
   )
 }
 
-export function DispatchQueue({ snapshot, loading, reachable }: {
+export function DispatchQueue({ snapshot, loading, reachable, onSelect }: {
   snapshot: Snapshot | null
   loading: boolean
   reachable: boolean
+  onSelect: SelectIssue
 }) {
+  const [repository, setRepository] = useState("")
+  const [urgentOnly, setUrgentOnly] = useState(false)
   const queue = snapshot?.dispatch_queue
-  const stale = queueIsStale(queue, reachable)
-  const waitingForRepository = queue?.repository_blocked ?? 0
+  const stale = Boolean(queue && (queue.stale || !reachable))
+  const blocked = queue?.repository_blocked ?? 0
+  const repositories = [...new Set([
+    ...Object.values(snapshot?.repository_routes ?? {}),
+    ...(queue?.issues.flatMap((issue) => issue.repository ? [issue.repository] : []) ?? []),
+  ])].sort()
+  const selection = repositories.includes(repository) ? repository : ""
+  const visible = queue?.issues.filter((issue) => (!urgentOnly || issue.priority === 1)
+    && (!selection || issue.repository === selection)) ?? []
+
   return (
-    <Card className="panel dispatch-board" role="region" aria-labelledby="dispatch-title">
-      <CardHeader className="panel-heading dispatch-board-header">
-        <div>
-          <h2 id="dispatch-title">Up next</h2>
-          <p>Ranked by priority, then oldest issue first.</p>
+    <section className="panel dispatch-board" aria-labelledby="dispatch-title">
+      <header className="panel-heading dispatch-board-header">
+        <h2 id="dispatch-title">Up next</h2>
+        <div className="queue-filters">
+          <div className="segmented" aria-label="Priority filter" role="group">
+            <button type="button" aria-pressed={!urgentOnly} onClick={() => setUrgentOnly(false)}>All</button>
+            <button type="button" aria-pressed={urgentOnly} onClick={() => setUrgentOnly(true)}>Urgent</button>
+          </div>
+          {repositories.length > 0 && <select className="dashboard-select" aria-label="Filter by repository" value={selection}
+            onChange={(event) => setRepository(event.target.value)}>
+            <option value="">All repositories</option>
+            {repositories.map((name) => <option key={name} value={name}>{name}</option>)}
+          </select>}
         </div>
-        {queue && <Badge variant="outline" className="queue-freshness" data-stale={stale}>
-          <span aria-hidden="true" />
-          {stale ? "Last known" : <time dateTime={queue.captured_at}>As of {time(queue.captured_at)}</time>}
-        </Badge>}
-      </CardHeader>
-      {waitingForRepository > 0 && (
+      </header>
+      {blocked > 0 && (
         <Alert className="mx-4 mb-3 w-auto">
           <GitBranch aria-hidden="true" />
-          <AlertDescription>
-            {number(waitingForRepository)} {waitingForRepository === 1 ? "issue needs" : "issues need"} labels that resolve to one configured repository.
-          </AlertDescription>
+          <AlertDescription>{number(blocked)} {blocked === 1 ? "issue needs" : "issues need"} labels that resolve to one configured repository.</AlertDescription>
         </Alert>
       )}
-      <Table aria-label="Dispatch candidates" className="queue-table">
-        <colgroup>
-          <col className="queue-rank-column" />
-          <col />
-          <col className="queue-priority-column" />
-          <col className="queue-state-column" />
-        </colgroup>
-        <TableHeader>
-          <TableRow>
-            <TableHead scope="col">Rank</TableHead>
-            <TableHead scope="col">Issue</TableHead>
-            <TableHead scope="col">Priority</TableHead>
-            <TableHead scope="col">State</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {queue?.issues.map((issue, rank) => {
-            const url = safeLink(issue.issue_url)
-            const priority = issue.priority == null ? undefined : priorities[issue.priority]
-            return (
-              <TableRow key={issue.issue_id}>
-                <TableCell className="queue-rank">{rank + 1}</TableCell>
-                <TableCell className="queue-issue">
-                  {url ? <a href={url} target="_blank" rel="noreferrer" className="queue-issue-link">
-                    {issue.issue_identifier}<ArrowUpRight size={13} aria-hidden="true" />
-                  </a> : <span className="queue-issue-id">{issue.issue_identifier}</span>}
-                  {issue.issue_title && <div>{issue.issue_title}</div>}
-                  {issue.repository && <small className="block text-xs text-muted-foreground">{issue.repository}</small>}
-                </TableCell>
-                <TableCell className="queue-priority">{priority ? (
-                  <Badge variant="outline" data-priority={priority.toLowerCase()}>{priority}</Badge>
-                ) : "—"}</TableCell>
-                <TableCell className="queue-issue-state">{issue.state}</TableCell>
-              </TableRow>
-            )
-          })}
-          {!queue?.issues.length && (
-            <TableRow className="queue-empty-row">
-              <TableCell colSpan={4}>
-                {loading ? <div className="queue-loading" role="status" aria-label="Loading dispatch queue">
-                  <Skeleton className="h-7 w-full" /><Skeleton className="h-7 w-full" />
-                </div> : <Empty className="empty-state queue-empty">
-                  <EmptyHeader>
-                    <EmptyMedia variant="icon">
-                      {queue ? <ListOrdered className="size-5" aria-hidden="true" /> : <Radio className="size-5" aria-hidden="true" />}
-                    </EmptyMedia>
-                    <EmptyTitle>{queue ? stale ? "No candidates in the last sync" : "No eligible issues" : "Dispatch queue unavailable"}</EmptyTitle>
-                    <EmptyDescription>{queue && !stale ? "Issues appear here when they match your workflow." : "Refresh the tracker to see which issues are eligible."}</EmptyDescription>
-                  </EmptyHeader>
-                  {!queue && snapshot?.health?.last_error && (
-                    <EmptyContent className="queue-empty-status">{snapshot.health.last_error}</EmptyContent>
-                  )}
-                </Empty>}
-              </TableCell>
-            </TableRow>
-          )}
-        </TableBody>
-      </Table>
-      {queue && <div className="queue-footnote">
-        <span>Retries have their own schedule. Dispatch also depends on available slots.</span>
-        {queue.count > queue.issues.length && <span>Showing {number(queue.issues.length)} of {number(queue.count)}</span>}
-      </div>}
-    </Card>
+      {loading ? <div className="loading-list" role="status" aria-label="Loading dispatch queue">
+        <Skeleton className="h-9" /><Skeleton className="h-9" /><Skeleton className="h-9" />
+      </div> : visible.length > 0 ? (
+        <Table aria-label="Dispatch candidates" className="ops-table queue-table">
+          <TableHeader><TableRow>
+            <TableHead scope="col">Issue</TableHead><TableHead scope="col" className="queue-repository-column">Repository</TableHead>
+            <TableHead scope="col">Priority</TableHead><TableHead scope="col" className="text-right">Action</TableHead>
+          </TableRow></TableHeader>
+          <TableBody>
+            {visible.map((issue) => {
+              const priority = issue.priority == null ? undefined : priorities[issue.priority]
+              return (
+                <TableRow key={issue.issue_id}>
+                  <TableCell className="queue-issue">
+                    <span className="mono text-muted-foreground">{issue.issue_identifier}</span>
+                    <span>{issue.issue_title}</span>
+                    {issue.repository && <small className="mono queue-repository-inline">{issue.repository}</small>}
+                  </TableCell>
+                  <TableCell className="mono text-muted-foreground queue-repository-column">{issue.repository ?? "—"}</TableCell>
+                  <TableCell>{priority ? <span className="queue-priority" data-priority={priority.toLowerCase()}>{priority}</span> : "—"}</TableCell>
+                  <TableCell className="text-right">
+                    <Button type="button" variant="secondary" size="sm" aria-haspopup="dialog"
+                      aria-label={`View ${issue.issue_identifier}`}
+                      onClick={(event) => onSelect(issue.issue_identifier, event.currentTarget, issue.issue_title, issue.issue_url)}>
+                      View <ChevronRight aria-hidden="true" />
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              )
+            })}
+          </TableBody>
+        </Table>
+      ) : <Empty icon={ListOrdered} title={!queue ? "Queue unavailable" : queue.issues.length ? "No matching issues" : "No issues ready to dispatch"}
+        detail={!queue ? "The queue appears after the next tracker sync." : queue.issues.length ? "Change the current filters to see more issues." : "Eligible Linear issues will appear here."} />}
+      {queue && <footer className="queue-footnote">
+        <span>{number(visible.length)} shown · {number(queue.count)} eligible</span>
+        <StatusBadge tone={stale ? "warning" : "muted"}>
+          {stale ? "Last known queue" : <time dateTime={queue.captured_at}>Synced {time(queue.captured_at)}</time>}
+        </StatusBadge>
+      </footer>}
+    </section>
   )
 }

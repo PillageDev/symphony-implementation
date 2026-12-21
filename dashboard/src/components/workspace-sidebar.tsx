@@ -1,5 +1,6 @@
-import { Gauge, GitBranch, LayoutDashboard, LogOut, MessageSquare, Server, Terminal } from "lucide-react"
+import { Gauge, GitBranch, LayoutDashboard, LogOut, MessageSquare, PanelLeft, Server, Terminal } from "lucide-react"
 
+import { number } from "@/format"
 import { Brand, StatusBadge } from "./operations"
 import {
   Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarHeader,
@@ -8,21 +9,23 @@ import {
 
 const navigation = [
   { href: "#overview", label: "Dispatch", icon: LayoutDashboard },
-  { href: "#sessions", label: "Sessions", icon: Terminal },
-  { href: "#usage", label: "Usage", icon: Gauge },
-  { href: "#chat", label: "Operator chat", icon: MessageSquare },
+  { href: "#sessions", label: "Agent sessions", icon: Terminal },
+  { href: "#usage", label: "Usage & limits", icon: Gauge },
   { href: "#repositories", label: "Repositories", icon: GitBranch },
+  { href: "#chat", label: "Operator chat", icon: MessageSquare },
 ]
 
-export function WorkspaceSidebar({ hash, connectionLabel, connectionTone, canSignOut, pending, onSignOut }: {
+export function WorkspaceSidebar({ hash, running, routes, connectionLabel, connectionTone, canSignOut, pending, onSignOut }: {
   hash: string
+  running?: number
+  routes?: number
   connectionLabel: string
   connectionTone: "success" | "warning" | "muted"
   canSignOut: boolean
   pending: boolean
   onSignOut: () => void
 }) {
-  const { isMobile, setOpenMobile } = useSidebar()
+  const { isMobile, open, setOpenMobile, toggleSidebar } = useSidebar()
 
   function closeNavigation() {
     if (isMobile) setOpenMobile(false)
@@ -43,6 +46,8 @@ export function WorkspaceSidebar({ hash, connectionLabel, connectionTone, canSig
                     <a href={href} aria-label={label} aria-current={hash === href ? "location" : undefined} onClick={closeNavigation}>
                       <Icon aria-hidden="true" />
                       <span>{label}</span>
+                      {href === "#sessions" && running != null && <small className="nav-count mono">{number(running)}</small>}
+                      {href === "#repositories" && routes != null && <small className="nav-count mono">{number(routes)}</small>}
                     </a>
                   </SidebarMenuButton>
                 </SidebarMenuItem>
@@ -57,16 +62,21 @@ export function WorkspaceSidebar({ hash, connectionLabel, connectionTone, canSig
           <Server size={15} aria-hidden="true" />
           <StatusBadge tone={connectionTone}>{connectionLabel}</StatusBadge>
         </div>
-        {canSignOut && (
-          <SidebarMenu>
-            <SidebarMenuItem>
-              <SidebarMenuButton type="button" aria-label="Sign out" tooltip="Sign out" disabled={pending} onClick={onSignOut}>
-                <LogOut aria-hidden="true" />
-                <span>Sign out</span>
-              </SidebarMenuButton>
-            </SidebarMenuItem>
-          </SidebarMenu>
-        )}
+        <SidebarMenu>
+          {!isMobile && <SidebarMenuItem>
+            <SidebarMenuButton type="button" aria-label={open ? "Collapse navigation" : "Expand navigation"}
+              tooltip={open ? "Collapse navigation" : "Expand navigation"} onClick={toggleSidebar}>
+              <PanelLeft aria-hidden="true" />
+              <span>Collapse navigation</span>
+            </SidebarMenuButton>
+          </SidebarMenuItem>}
+          {canSignOut && <SidebarMenuItem>
+            <SidebarMenuButton type="button" aria-label="Sign out" tooltip="Sign out" disabled={pending} onClick={onSignOut}>
+              <LogOut aria-hidden="true" />
+              <span>Sign out</span>
+            </SidebarMenuButton>
+          </SidebarMenuItem>}
+        </SidebarMenu>
       </SidebarFooter>
     </Sidebar>
   )

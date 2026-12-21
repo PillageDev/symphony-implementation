@@ -1,10 +1,9 @@
-import { ArrowRight, GitBranch, LockKeyhole, RefreshCw } from "lucide-react"
+import { ArrowRight, Eye, EyeOff, GitBranch, KeyRound, RefreshCw } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
-import type { CSSProperties, FormEvent } from "react"
+import type { CSSProperties, FormEvent, ReactNode } from "react"
 import { ApiError, request, useResource } from "./api"
 import type { Snapshot } from "./api"
-import { time } from "./format"
-import { ActivityPanel, Brand, IssueSessions, Notice, OperationsSide, StatusBadge, UsagePanel } from "./components/operations"
+import { ActivityPanel, Brand, Notice, OperationsSide } from "./components/operations"
 import { DispatchQueue, QueueSummary } from "./components/dispatch-queue"
 import { IssuePanel } from "./components/issue-panel"
 import type { IssueSelection } from "./components/issue-panel"
@@ -12,16 +11,17 @@ import { RepositorySettingsPanel } from "./components/repository-settings"
 import { OperatorChat } from "./components/operator-chat"
 import { Alert, AlertDescription, AlertTitle } from "./components/ui/alert"
 import { Button } from "./components/ui/button"
-import { Card } from "./components/ui/card"
 import { Input } from "./components/ui/input"
 import { Field, FieldError, FieldLabel } from "./components/ui/field"
-import { Separator } from "./components/ui/separator"
 import { SidebarInset, SidebarProvider, SidebarTrigger } from "./components/ui/sidebar"
 import { Spinner } from "./components/ui/spinner"
+import { AgentSessions } from "./components/agent-sessions"
+import { Usage } from "./components/usage"
 import { WorkspaceSidebar } from "./components/workspace-sidebar"
 
 function AuthForm({ onSuccess }: { onSuccess: () => void }) {
   const [token, setToken] = useState("")
+  const [showToken, setShowToken] = useState(false)
   const [pending, setPending] = useState(false)
   const [message, setMessage] = useState("")
 
@@ -48,27 +48,59 @@ function AuthForm({ onSuccess }: { onSuccess: () => void }) {
   }
 
   return (
-    <main className="shell auth-page" id="overview" tabIndex={-1}>
-      <Card className="panel auth-panel" aria-labelledby="auth-title">
-        <span className="metric-icon auth-icon"><LockKeyhole size={23} /></span>
-        <h1 id="auth-title">Sign in to Symphony</h1>
-        <p>Enter your dashboard token to view agent operations.</p>
+    <main className="auth-page" id="dashboard-content" tabIndex={-1}>
+      <section className="auth-panel" aria-labelledby="auth-title">
+        <h1 id="auth-title">Unlock dashboard</h1>
+        <p>Enter your dashboard token.</p>
         <form onSubmit={signIn}>
           <Field>
             <FieldLabel htmlFor="token">Dashboard token</FieldLabel>
-            <Input id="token" type="password" name="token" autoComplete="current-password" required
-              aria-describedby={message ? "sign-in-error" : undefined}
-              value={token} onChange={(event) => setToken(event.target.value)} />
+            <div className="auth-input">
+              <KeyRound size={17} aria-hidden="true" />
+              <Input id="token" type={showToken ? "text" : "password"} name="token" autoComplete="current-password" required
+                aria-describedby={message ? "sign-in-error" : undefined} aria-invalid={Boolean(message)}
+                value={token} onChange={(event) => setToken(event.target.value)} />
+              <Button variant="ghost" size="icon" type="button" onClick={() => setShowToken((visible) => !visible)}
+                aria-label={showToken ? "Hide token" : "Show token"}>
+                {showToken ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
+              </Button>
+            </div>
             {message && <FieldError id="sign-in-error">{message}</FieldError>}
           </Field>
-          <Button type="submit" disabled={!token || pending}>
-            {pending ? "Signing in…" : "Sign in"}
-            {pending ? <Spinner aria-hidden="true" /> : <ArrowRight size={15} aria-hidden="true" />}
+          <Button type="submit" className="surface-action auth-submit" disabled={!token || pending}>
+            {pending ? "Signing in…" : "Continue to dashboard"}
+            {pending ? <Spinner aria-hidden="true" /> : <ArrowRight size={16} aria-hidden="true" />}
           </Button>
         </form>
-      </Card>
+      </section>
     </main>
   )
+}
+
+const viewTitles = {
+  "#overview": "Dispatch",
+  "#sessions": "Agent sessions",
+  "#usage": "Usage & limits",
+  "#repositories": "Repositories",
+  "#chat": "Operator chat",
+}
+
+function currentView() {
+  const hash = window.location.hash
+  return Object.hasOwn(viewTitles, hash) ? hash as keyof typeof viewTitles : "#overview"
+}
+
+function PageHeading({ title, subtitle, children }: { title: string; subtitle?: ReactNode; children?: ReactNode }) {
+  return <header className="page-heading">
+    <div>
+      <div className="page-title-line">
+        <SidebarTrigger className="workspace-trigger" aria-label="Toggle navigation" />
+        <h1>{title}</h1>
+      </div>
+      {subtitle && <p>{subtitle}</p>}
+    </div>
+    {children}
+  </header>
 }
 
 export function App() {
@@ -80,20 +112,20 @@ export function App() {
   const [pending, setPending] = useState(false)
   const [refreshMessage, setRefreshMessage] = useState("")
   const [actionError, setActionError] = useState("")
-  const [hash, setHash] = useState(() => window.location.hash || "#overview")
+  const [hash, setHash] = useState(currentView)
   const [now, setNow] = useState(Date.now)
   const resource = useResource<Snapshot>(locked ? null : "state", revision)
   const snapshot = resource.data
   const needsAuth = locked || resource.status === "unauthorized"
   const showRepositories = hash === "#repositories"
   const showChat = hash === "#chat"
-  const showDispatch = !showRepositories && !showChat
+  const showDispatch = hash === "#overview"
 
   useEffect(() => {
     const interval = setInterval(() => {
       if (!document.hidden) setNow(Date.now())
     }, 1000)
-    const updateHash = () => setHash(window.location.hash || "#overview")
+    const updateHash = () => setHash(currentView())
     window.addEventListener("hashchange", updateHash)
     return () => {
       clearInterval(interval)
@@ -102,11 +134,7 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    if (hash === "#repositories" || hash === "#chat") {
-      main.current?.scrollIntoView({ block: "start" })
-    } else if (hash === "#sessions" || hash === "#usage") {
-      document.getElementById(hash.slice(1))?.scrollIntoView({ block: "start" })
-    }
+    main.current?.scrollIntoView({ block: "start" })
   }, [hash])
 
   useEffect(() => {
@@ -164,7 +192,7 @@ export function App() {
   if (needsAuth) {
     return (
       <div className="auth-shell">
-        <a href="#overview" className="skip-link">Skip to content</a>
+        <a href="#dashboard-content" className="skip-link">Skip to content</a>
         <header className="auth-brand"><Brand /></header>
         <AuthForm onSuccess={() => {
           setSelection(null)
@@ -177,77 +205,62 @@ export function App() {
   }
 
   return (
-    <SidebarProvider className="workspace-shell" style={{ "--sidebar-width": "12.25rem", "--sidebar-width-icon": "3.5rem" } as CSSProperties}>
-      <a href={showChat ? "#chat" : showRepositories ? "#repositories" : "#overview"} className="skip-link">Skip to content</a>
-      <WorkspaceSidebar
-        hash={hash}
-        connectionLabel={connectionLabel}
-        connectionTone={connectionTone}
-        canSignOut={Boolean(snapshot?.auth_required)}
-        pending={pending}
-        onSignOut={signOut}
-      />
-      <SidebarInset ref={main} className="dashboard" id="overview" tabIndex={-1}>
-        <header className="page-heading">
-          <div className="page-title-area">
-            <div className="page-title-line">
-              <SidebarTrigger className="workspace-trigger" aria-label="Toggle navigation" />
-              <Separator orientation="vertical" className="heading-separator" />
-              <h1>{showChat ? "Operator chat" : showRepositories ? "Repositories" : "Dispatch"}</h1>
-              <div className="mobile-connection"><StatusBadge tone={connectionTone}>{connectionLabel}</StatusBadge></div>
-            </div>
-            <p>{showChat ? "Ask about project progress, agent activity, or Linear issues." : showRepositories
-              ? snapshot?.health?.tracker_scope === "workspace" ? "Entire Linear workspace" : "Configure the repositories Symphony works in."
-              : snapshot ? <>Snapshot at <time dateTime={snapshot.generated_at}>{time(snapshot.generated_at)}</time></> : "Waiting for the first service snapshot"}</p>
-          </div>
+    <SidebarProvider className="workspace-shell" style={{ "--sidebar-width": "13.75rem", "--sidebar-width-icon": "3.5rem" } as CSSProperties}>
+      <a href="#dashboard-content" className="skip-link" onClick={(event) => {
+        event.preventDefault()
+        main.current?.focus()
+      }}>Skip to content</a>
+      <WorkspaceSidebar hash={hash} running={snapshot?.counts.running}
+        routes={snapshot?.repository_routes && Object.keys(snapshot.repository_routes).length}
+        connectionLabel={connectionLabel} connectionTone={connectionTone}
+        canSignOut={Boolean(snapshot?.auth_required)} pending={pending} onSignOut={signOut} />
+      <SidebarInset ref={main} className="dashboard" id="dashboard-content" tabIndex={-1}>
+        {(showDispatch || showChat) && <PageHeading title={viewTitles[hash]}
+          subtitle={showChat ? "Ask about project progress, agent activity, or Linear issues." : undefined}>
           {showDispatch && <div className="refresh-controls">
-            <Button type="button" className="refresh-button" disabled={pending} onClick={refreshTracker}>
+            <Button type="button" className="surface-action refresh-button" disabled={pending} onClick={refreshTracker}>
               {pending ? <Spinner aria-hidden="true" /> : <RefreshCw size={16} aria-hidden="true" />}
-              {pending ? "Queuing…" : "Refresh tracker"}
+              {pending ? "Queuing…" : "Refresh"}
             </Button>
             <span className="refresh-message" role="status">{refreshMessage}</span>
           </div>}
-        </header>
+        </PageHeading>}
         {resource.error && <Notice>{resource.error.message}</Notice>}
-        <section id="repositories" tabIndex={-1} className={showRepositories ? "scroll-mt-4" : "hidden"} aria-label="Repository settings">
+        {actionError && <Notice>{actionError}</Notice>}
+        <section hidden={!showRepositories} aria-label="Repository settings">
           <RepositorySettingsPanel snapshot={snapshot} connected={connected}
+            heading={(action) => <PageHeading title="Repositories">{action}</PageHeading>}
             onReload={() => setRevision((value) => value + 1)}
             onUnauthorized={() => { setLocked(true); setSelection(null) }} />
         </section>
-        <section id="chat" tabIndex={-1} hidden={!showChat} aria-label="Operator chat">
+        <section hidden={!showChat} aria-label="Operator chat">
           <OperatorChat available={snapshot?.chat_available === true} connected={connected}
             onUnauthorized={() => { setLocked(true); setSelection(null) }} />
         </section>
-        <div className={showDispatch ? "contents" : "hidden"}>
-          {actionError && <Notice>{actionError}</Notice>}
-          {snapshot?.repository_settings?.awaiting_routes && <Alert className="mb-4">
+        {showDispatch && <div className="dispatch-stack">
+          {snapshot?.repository_settings?.awaiting_routes && <Alert>
             <GitBranch aria-hidden="true" />
             <AlertTitle>Dispatch is waiting for a repository route</AlertTitle>
             <AlertDescription>
               <a className="font-medium text-primary underline underline-offset-3" href="#repositories">Configure repositories</a>
             </AlertDescription>
           </Alert>}
-          <QueueSummary snapshot={snapshot} reachable={connected} />
-          <div className="dispatch-layout">
-            <div className="dispatch-main">
-              <DispatchQueue
-                snapshot={snapshot}
-                loading={resource.status === "loading" && !snapshot}
-                reachable={connected}
-              />
-              <IssueSessions snapshot={snapshot} loading={resource.status === "loading"} now={now} onSelect={selectIssue} />
-            </div>
-            <aside className="dispatch-side" aria-label="Operations status">
-              <OperationsSide snapshot={snapshot} />
-              <ActivityPanel snapshot={snapshot} onSelect={selectIssue} />
-            </aside>
-          </div>
-          <UsagePanel snapshot={snapshot} />
-          <IssuePanel selection={selection} now={now} onClose={() => setSelection(null)} restoreFocus={() => {
-            if (issueTrigger.current?.isConnected) issueTrigger.current.focus()
-            else main.current?.focus()
-          }} />
-        </div>
+          <QueueSummary snapshot={snapshot} reachable={connected} now={now} />
+          <DispatchQueue snapshot={snapshot} loading={resource.status === "loading" && !snapshot}
+            reachable={connected} onSelect={selectIssue} />
+          <aside className="dispatch-side" aria-label="Operations status">
+            <OperationsSide snapshot={snapshot} />
+            <ActivityPanel snapshot={snapshot} onSelect={selectIssue} />
+          </aside>
+        </div>}
+        {hash === "#sessions" && <AgentSessions snapshot={snapshot} loading={resource.status === "loading" && !snapshot} now={now} onSelect={selectIssue}
+          heading={(action) => <PageHeading title="Agent sessions">{action}</PageHeading>} />}
+        {hash === "#usage" && <Usage snapshot={snapshot} onSelect={selectIssue}
+          heading={(action) => <PageHeading title="Usage & limits">{action}</PageHeading>} />}
+        <IssuePanel selection={selection} now={now} onClose={() => setSelection(null)} restoreFocus={() => {
+          if (issueTrigger.current?.isConnected && issueTrigger.current.getClientRects().length) issueTrigger.current.focus()
+          else main.current?.focus()
+        }} />
       </SidebarInset>
     </SidebarProvider>
   )

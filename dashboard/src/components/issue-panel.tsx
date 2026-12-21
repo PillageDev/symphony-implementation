@@ -25,6 +25,7 @@ export function IssuePanel({ selection, now, onClose, restoreFocus }: {
   const headline = details?.issue_title || selection?.title || details?.running?.issue_title || details?.retry?.issue_title || "Issue details"
   const running = details?.running
   const retry = details?.retry
+  const trackerState = details?.tracked?.state ?? running?.state
 
   return (
     <Sheet open={selection !== null} onOpenChange={(open) => { if (!open) onClose() }}>
@@ -58,8 +59,8 @@ export function IssuePanel({ selection, now, onClose, restoreFocus }: {
                     {details.repository && <div><dt>Repository</dt><dd>
                       <a className="underline underline-offset-2" href={`https://github.com/${details.repository.split("/").map(encodeURIComponent).join("/")}`} target="_blank" rel="noreferrer">{details.repository}</a>
                     </dd></div>}
+                    {trackerState && <div><dt>Tracker state</dt><dd>{trackerState}</dd></div>}
                     {running && <>
-                      <div><dt>Tracker state</dt><dd>{running.state}</dd></div>
                       <div><dt>Session ID</dt><dd>{running.session_id || "Starting"}</dd></div>
                       <div><dt>Turns</dt><dd>{number(running.turn_count)}</dd></div>
                       <div><dt>Elapsed</dt><dd>{age(running.started_at, now)}</dd></div>

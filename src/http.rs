@@ -511,6 +511,7 @@ async fn asset(State(app): State<AppState>, Path(file): Path<String>) -> Respons
         Some("woff") => "font/woff",
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
+        Some("webp") => "image/webp",
         _ => return not_found().await,
     };
     static_file(app.assets.join("assets").join(file), mime, true).await

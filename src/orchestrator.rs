@@ -1,6 +1,6 @@
 use std::{
     cmp::Ordering,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -34,6 +34,8 @@ const CONTINUE_DELAY: Duration = Duration::from_secs(1);
 const MAX_HISTORY: usize = 128;
 const MAX_EVENTS: usize = 80;
 const QUEUE_DISPLAY_LIMIT: usize = 40;
+const USAGE_BUCKET_SECONDS: i64 = 300;
+const USAGE_BUCKETS: i64 = 288;
 const IDLE_QUEUE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
@@ -153,6 +155,15 @@ struct CandidateSnapshot {
     repository_blocked: usize,
 }
 
+#[derive(Serialize)]
+struct QueueView<'a> {
+    captured_at: DateTime<Utc>,
+    stale: bool,
+    count: usize,
+    repository_blocked: usize,
+    issues: Vec<&'a QueueIssue>,
+}
+
 struct RunMinute {
     index: u64,
     started: u64,
@@ -209,6 +220,72 @@ impl RunFlow {
     }
 }
 
+#[derive(Serialize)]
+struct FinishedSession {
+    #[serde(flatten)]
+    issue: QueueIssue,
+    session_id: String,
+    model: Option<String>,
+    ended_at: DateTime<Utc>,
+    seconds_running: u64,
+    outcome: &'static str,
+    tokens: TokenUsage,
+}
+
+struct DashboardHistory {
+    started_at: DateTime<Utc>,
+    usage: BTreeMap<i64, TokenUsage>,
+    sessions: VecDeque<FinishedSession>,
+}
+
+impl DashboardHistory {
+    fn new() -> Self {
+        Self {
+            started_at: Utc::now(),
+            usage: BTreeMap::new(),
+            sessions: VecDeque::new(),
+        }
+    }
+
+    fn record_tokens(&mut self, at: DateTime<Utc>, input: u64, output: u64, total: u64) {
+        if input == 0 && output == 0 && total == 0 {
+            return;
+        }
+        let index = at.timestamp().div_euclid(USAGE_BUCKET_SECONDS);
+        let bucket = self.usage.entry(index).or_default();
+        bucket.input_tokens = bucket.input_tokens.saturating_add(input);
+        bucket.output_tokens = bucket.output_tokens.saturating_add(output);
+        bucket.total_tokens = bucket.total_tokens.saturating_add(total);
+        while self.usage.len() > USAGE_BUCKETS as usize {
+            self.usage.pop_first();
+        }
+    }
+
+    fn usage_view(&self, now: DateTime<Utc>) -> Value {
+        let latest = now.timestamp().div_euclid(USAGE_BUCKET_SECONDS);
+        let points = self.usage.range(latest - USAGE_BUCKETS + 1..=latest).map(|(index, tokens)| {
+            json!({ "start": index * USAGE_BUCKET_SECONDS, "tokens": tokens })
+        }).collect::<Vec<_>>();
+        json!({ "started_at": self.started_at, "bucket_seconds": USAGE_BUCKET_SECONDS, "points": points })
+    }
+
+    fn finish(&mut self, entry: &Running, outcome: &'static str) {
+        let Some(session_id) = entry.session_id.clone() else {
+            return;
+        };
+        self.sessions.push_front(FinishedSession {
+            issue: QueueIssue::from(&entry.issue),
+            session_id,
+            model: entry.original_config.codex.model.clone(),
+            ended_at: Utc::now(),
+            seconds_running: entry.started.elapsed().as_secs(),
+            outcome,
+            tokens: entry.usage,
+        });
+        self.sessions.truncate(MAX_EVENTS);
+    }
+}
+
 enum TrackerJob {
     Startup(u64, Result<()>),
     Reconcile(u64, Vec<String>, Result<Vec<Issue>, TrackerError>),
@@ -229,6 +306,7 @@ pub struct Orchestrator {
     cleaning: HashSet<String>,
     candidates: Option<CandidateSnapshot>,
     flow: RunFlow,
+    dashboard_history: DashboardHistory,
     history: HashMap<String, KnownIssue>,
     history_order: VecDeque<String>,
     events: VecDeque<Activity>,
@@ -282,6 +360,7 @@ impl Orchestrator {
             cleaning: HashSet::new(),
             candidates: None,
             flow: RunFlow::new(),
+            dashboard_history: DashboardHistory::new(),
             history: HashMap::new(),
             history_order: VecDeque::new(),
             events: VecDeque::new(),
@@ -764,27 +843,24 @@ impl Orchestrator {
         if self.shutting_down {
             return;
         }
-        let issue = entry.issue;
-        if !matches!(entry.stop, Some(Stop::Released))
-            && contains_state(&self.config.tracker.terminal_states, &issue.state)
+        if matches!(entry.stop, Some(Stop::Terminal))
+            || (!matches!(entry.stop, Some(Stop::Released))
+                && contains_state(&self.config.tracker.terminal_states, &entry.issue.state))
         {
-            self.cleanup(issue.clone(), entry.original_config);
-            self.release(&issue, "Issue reached a terminal state");
+            self.dashboard_history.finish(&entry, "Terminal issue");
+            self.cleanup(entry.issue.clone(), entry.original_config);
+            self.release(&entry.issue, "Issue reached a terminal state");
+            return;
+        }
+        if matches!(entry.stop, Some(Stop::Released)) {
+            self.dashboard_history.finish(&entry, "Released");
+            self.release(&entry.issue, "Issue is no longer eligible");
             return;
         }
         let failure = match entry.stop {
-            Some(Stop::Terminal) => {
-                self.cleanup(issue.clone(), entry.original_config);
-                self.release(&issue, "Issue reached a terminal state");
-                return;
-            }
-            Some(Stop::Released) => {
-                self.release(&issue, "Issue is no longer eligible");
-                return;
-            }
             Some(Stop::Stalled) => Some("Agent inactivity timeout".into()),
             Some(Stop::Budget) => Some("Token budget reached".into()),
-            Some(Stop::Shutdown) => return,
+            Some(Stop::Shutdown | Stop::Terminal | Stop::Released) => return,
             None => result.err(),
         };
         let failure = failure.or_else(|| {
@@ -800,7 +876,15 @@ impl Orchestrator {
         } else {
             1
         };
-        self.retry(issue, entry.original_config, attempt, failure);
+        self.dashboard_history.finish(
+            &entry,
+            if failure.is_some() {
+                "Retry scheduled"
+            } else {
+                "Continued"
+            },
+        );
+        self.retry(entry.issue, entry.original_config, attempt, failure);
     }
 
     fn retry(
@@ -907,16 +991,18 @@ impl Orchestrator {
                     .usage
                     .total_tokens
                     .saturating_sub(entry.usage.total_tokens);
-                self.totals.input_tokens = self.totals.input_tokens.saturating_add(
-                    data.usage
-                        .input_tokens
-                        .saturating_sub(entry.usage.input_tokens),
-                );
-                self.totals.output_tokens = self.totals.output_tokens.saturating_add(
-                    data.usage
-                        .output_tokens
-                        .saturating_sub(entry.usage.output_tokens),
-                );
+                let input = data
+                    .usage
+                    .input_tokens
+                    .saturating_sub(entry.usage.input_tokens);
+                let output = data
+                    .usage
+                    .output_tokens
+                    .saturating_sub(entry.usage.output_tokens);
+                self.totals.input_tokens = self.totals.input_tokens.saturating_add(input);
+                self.totals.output_tokens = self.totals.output_tokens.saturating_add(output);
+                self.dashboard_history
+                    .record_tokens(Utc::now(), input, output, delta);
                 self.totals.total_tokens = self.totals.total_tokens.saturating_add(delta);
                 self.totals.daily_tokens = self.totals.daily_tokens.saturating_add(delta);
                 entry.usage = data.usage;
@@ -1318,7 +1404,7 @@ impl Orchestrator {
         }
     }
 
-    fn queue_view(&self) -> Option<Value> {
+    fn queue_view(&self) -> Option<QueueView<'_>> {
         let queue = self.candidates.as_ref()?;
         let eligible = queue.issues.iter().filter(|issue| {
             !self.running.contains_key(&issue.issue_id)
@@ -1328,14 +1414,15 @@ impl Orchestrator {
         let stale_after = Duration::from_millis(self.config.polling.interval_ms)
             .max(IDLE_QUEUE_INTERVAL)
             .saturating_mul(2);
-        Some(json!({
-            "captured_at": queue.captured_at,
-            "stale": self.poll_error.is_some() || self.reload_error.is_some()
+        Some(QueueView {
+            captured_at: queue.captured_at,
+            stale: self.poll_error.is_some()
+                || self.reload_error.is_some()
                 || queue.captured.elapsed() > stale_after,
-            "count": eligible.clone().count(),
-            "repository_blocked": queue.repository_blocked,
-            "issues": eligible.take(QUEUE_DISPLAY_LIMIT).collect::<Vec<_>>(),
-        }))
+            count: eligible.clone().count(),
+            repository_blocked: queue.repository_blocked,
+            issues: eligible.take(QUEUE_DISPLAY_LIMIT).collect(),
+        })
     }
 
     fn publish(&self) {
@@ -1360,8 +1447,10 @@ impl Orchestrator {
                 .iter()
                 .map(|entry| entry.started.elapsed().as_secs_f64())
                 .sum::<f64>();
+        let now = Utc::now();
+        let queue = self.queue_view();
         let state = json!({
-            "generated_at": Utc::now(),
+            "generated_at": now,
             "counts": { "running": running.len(), "retrying": retrying.len() },
             "running": running.iter().map(|entry| entry.view()).collect::<Vec<_>>(),
             "retrying": retrying.iter().map(|entry| entry.view()).collect::<Vec<_>>(),
@@ -1385,8 +1474,10 @@ impl Orchestrator {
                 "daily_tokens": self.totals.daily_tokens, "budget_day": self.totals.budget_day,
             },
             "recent_events": self.events,
-            "dispatch_queue": self.queue_view(),
+            "dispatch_queue": queue,
             "run_flow": self.flow.view(),
+            "usage_history": self.dashboard_history.usage_view(now),
+            "completed_sessions": self.dashboard_history.sessions,
         });
         let mut issues = HashMap::new();
         for (id, record) in &self.history {
@@ -1408,6 +1499,20 @@ impl Orchestrator {
                 "tracked": { "state": issue.state, "labels": issue.labels, "priority": issue.priority },
             });
             issues.insert(issue.identifier.clone(), view);
+        }
+        if let Some(queue) = queue {
+            for issue in queue.issues {
+                issues
+                    .entry(issue.issue_identifier.clone())
+                    .or_insert_with(|| {
+                        json!({
+                            "issue_identifier": issue.issue_identifier, "issue_id": issue.issue_id,
+                            "issue_title": issue.issue_title, "issue_url": issue.issue_url,
+                            "repository": issue.repository, "status": "queued",
+                            "tracked": { "state": issue.state, "priority": issue.priority },
+                        })
+                    });
+            }
         }
         self.snapshots.send_replace(Arc::new(Snapshot {
             state,
@@ -1462,6 +1567,7 @@ impl Running {
             "issue_title": self.issue.title, "issue_url": self.issue.url, "state": self.issue.state,
             "repository": self.issue.repository,
             "workspace": { "path": self.workspace }, "session_id": self.session_id,
+            "model": self.original_config.codex.model,
             "codex_app_server_pid": self.pid, "turn_count": self.turn_count,
             "last_event": self.last_event.as_ref().map(|event| &event.event),
             "last_message": self.last_event.as_ref().map(|event| &event.message),
@@ -1550,4 +1656,46 @@ fn redact(message: String, secret: &str) -> String {
         .take(400)
         .filter(|ch| !ch.is_control())
         .collect()
+}
+
+#[cfg(test)]
+mod dashboard_history_tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_history_aggregates_usage_and_expires_old_buckets() {
+        let mut history = DashboardHistory::new();
+        let start = DateTime::from_timestamp(USAGE_BUCKET_SECONDS * 2, 0).unwrap();
+        history.record_tokens(start, 100, 10, 110);
+        history.record_tokens(start + TimeDelta::seconds(1), 30, 5, 35);
+        let view = history.usage_view(start);
+        assert_eq!(view["points"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            view["points"][0]["tokens"],
+            json!({
+                "input_tokens": 130, "output_tokens": 15, "total_tokens": 145,
+            })
+        );
+
+        let expiry = start + TimeDelta::seconds(USAGE_BUCKET_SECONDS * USAGE_BUCKETS);
+        assert!(
+            history.usage_view(expiry)["points"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        for index in 0..=USAGE_BUCKETS {
+            history.record_tokens(
+                start + TimeDelta::seconds(index * USAGE_BUCKET_SECONDS),
+                1,
+                1,
+                2,
+            );
+        }
+        assert_eq!(history.usage.len(), USAGE_BUCKETS as usize);
+        assert_eq!(
+            history.usage_view(expiry)["points"][0]["start"],
+            start.timestamp() + USAGE_BUCKET_SECONDS
+        );
+    }
 }

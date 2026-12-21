@@ -6,7 +6,7 @@ export interface Tokens {
   total_tokens: number
 }
 
-interface IssueSummary {
+export interface IssueSummary {
   issue_id: string
   issue_identifier: string
   issue_title?: string
@@ -17,12 +17,29 @@ interface IssueSummary {
 export interface RunningIssue extends IssueSummary {
   state: string
   session_id?: string | null
+  model?: string | null
+  stopping?: boolean
   turn_count: number
   last_event?: string | null
   last_message?: string | null
   started_at: string
   last_event_at?: string | null
   tokens: Tokens
+}
+
+export interface CompletedSession extends IssueSummary {
+  session_id: string
+  model?: string | null
+  ended_at: string
+  seconds_running: number
+  outcome: string
+  tokens: Tokens
+}
+
+export interface UsageHistory {
+  started_at: string
+  bucket_seconds: number
+  points: { start: number; tokens: Tokens }[]
 }
 
 export interface RetryingIssue extends IssueSummary {
@@ -73,6 +90,8 @@ export interface Snapshot {
   running: RunningIssue[]
   retrying: RetryingIssue[]
   codex_totals: Tokens & { seconds_running: number }
+  completed_sessions?: CompletedSession[]
+  usage_history?: UsageHistory
   rate_limits?: unknown
   auth_required?: boolean
   chat_available?: boolean
@@ -100,6 +119,7 @@ export interface Snapshot {
 export interface IssueDetails extends Partial<IssueSummary> {
   issue_identifier: string
   status: string
+  tracked?: { state?: string }
   workspace?: { path?: string | null } | null
   attempts?: { restart_count?: number | null; current_retry_attempt?: number | null }
   running?: RunningIssue | null
