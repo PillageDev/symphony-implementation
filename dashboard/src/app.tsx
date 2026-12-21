@@ -8,6 +8,7 @@ import { DispatchQueue, QueueSummary } from "./components/dispatch-queue"
 import { IssuePanel } from "./components/issue-panel"
 import type { IssueSelection } from "./components/issue-panel"
 import { RepositorySettingsPanel } from "./components/repository-settings"
+import { RunSettingsPanel } from "./components/run-settings"
 import { Alert, AlertDescription, AlertTitle } from "./components/ui/alert"
 import { Button } from "./components/ui/button"
 import { Input } from "./components/ui/input"
@@ -84,6 +85,7 @@ const viewTitles = {
   "#usage": "Usage & limits",
   "#repositories": "Repositories",
   "#chat": "Threads",
+  "#settings": "Settings",
 }
 
 function currentView() {
@@ -257,6 +259,12 @@ export function App() {
             heading={(action) => <PageHeading title="Repositories">{action}</PageHeading>}
             onReload={() => setRevision((value) => value + 1)}
             onUnauthorized={() => { setLocked(true); setSelection(null) }} />
+        </section>
+        <section className="dashboard-view" hidden={hash !== "#settings"} aria-label="Run settings">
+          <RunSettingsPanel configuration={snapshot?.run_settings} connected={connected}
+            heading={(action) => <PageHeading title="Settings">{action}</PageHeading>}
+            onReload={() => setRevision((value) => value + 1)}
+            onUnauthorized={lockDashboard} />
         </section>
         <section className="dashboard-view" hidden={!showChat} aria-label="Operator chat">
           <Suspense fallback={<p className="m-6 flex items-center gap-2 text-sm text-muted-foreground" role="status">

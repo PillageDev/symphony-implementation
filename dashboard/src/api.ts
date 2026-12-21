@@ -99,6 +99,30 @@ export interface RepositoryConfiguration {
   repository_settings: RepositorySettings
 }
 
+export interface RunSettingsValues {
+  max_tokens_per_run: number | null
+  max_daily_tokens: number | null
+  max_total_tokens: number | null
+  max_concurrent_agents: number
+  max_concurrent_agents_by_state: Record<string, number>
+  max_turns: number
+  max_retry_backoff_ms: number
+  poll_interval_ms: number
+  hook_timeout_ms: number
+  read_timeout_ms: number
+  turn_timeout_ms: number
+  stall_timeout_ms: number
+  codex_model: string | null
+}
+
+export interface RunSettings {
+  generated_at: string
+  version: string
+  values: RunSettingsValues
+  active_states: string[]
+  overridden: (keyof RunSettingsValues)[]
+}
+
 export interface Snapshot {
   generated_at: string
   counts: { running: number; retrying: number }
@@ -134,6 +158,7 @@ export interface Snapshot {
   recent_events?: ActivityEvent[]
   repository_routes?: Record<string, string>
   repository_settings?: RepositorySettings
+  run_settings?: RunSettings
 }
 
 export interface IssueDetails extends Partial<IssueSummary> {

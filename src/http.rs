@@ -34,9 +34,11 @@ use crate::{
     },
     config::{MAX_REPOSITORY_SETTINGS_BYTES, validate_repository_routes},
     orchestrator::{
-        DashboardCommand, DispatchError, Refresh, RepositoryUpdate, RepositoryUpdateError, Snapshot,
+        DashboardCommand, DispatchError, Refresh, RepositoryUpdate, RepositoryUpdateError,
+        RunSettingsError, RunSettingsUpdate, Snapshot,
     },
     process::random_id,
+    settings::{MAX_RUN_SETTINGS_BYTES, RunOverrides},
 };
 
 const COOKIE: &str = "symphony_session";
@@ -115,6 +117,10 @@ pub async fn bind(
         .route(
             "/settings/repositories",
             put(update_repositories).layer(DefaultBodyLimit::max(MAX_REPOSITORY_SETTINGS_BYTES)),
+        )
+        .route(
+            "/settings/run",
+            put(update_run_settings).layer(DefaultBodyLimit::max(MAX_RUN_SETTINGS_BYTES)),
         )
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .route("/auth", post(sign_in).delete(sign_out))
@@ -458,6 +464,81 @@ async fn update_repositories(
             "Could not confirm the save. Check the current settings before retrying.",
         ),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RunSettingsChange {
+    Fields(RunOverrides),
+    Restore(()),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunSettingsInput {
+    version: String,
+    changes: RunSettingsChange,
+}
+
+async fn update_run_settings(
+    State(app): State<AppState>,
+    request: Result<Json<RunSettingsInput>, JsonRejection>,
+) -> Response {
+    let Json(input) = match request {
+        Ok(input) => input,
+        Err(error) => {
+            return api_error(
+                error.status(),
+                "invalid_request",
+                "Send a run settings version and changes.",
+            );
+        }
+    };
+    let (reply, result) = oneshot::channel();
+    let command = RunSettingsUpdate {
+        version: input.version,
+        changes: match input.changes {
+            RunSettingsChange::Fields(changes) => Some(changes),
+            RunSettingsChange::Restore(()) => None,
+        },
+        reply,
+    };
+    if app
+        .dashboard_commands
+        .try_send(DashboardCommand::RunSettings(command))
+        .is_ok()
+    {
+        match tokio::time::timeout(Duration::from_secs(8), result).await {
+            Ok(Ok(Ok(saved))) => return Json(saved).into_response(),
+            Ok(Ok(Err(RunSettingsError::Conflict))) => {
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "run_settings_changed",
+                    "Run settings changed. Load the latest settings before saving.",
+                );
+            }
+            Ok(Ok(Err(RunSettingsError::Invalid(message)))) => {
+                return api_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_run_settings",
+                    &message,
+                );
+            }
+            Ok(Ok(Err(RunSettingsError::Storage))) => {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "run_settings_storage_error",
+                    "Could not confirm the save. Check the current settings before retrying.",
+                );
+            }
+            _ => {}
+        }
+    }
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "run_settings_unavailable",
+        "Could not confirm the save. Check the current settings before retrying.",
+    )
 }
 
 async fn health(State(app): State<AppState>) -> Response {
