@@ -329,7 +329,6 @@ impl Config {
         for (field, value) in [
             ("polling.interval_ms", self.polling.interval_ms),
             ("hooks.timeout_ms", self.hooks.timeout_ms),
-            ("agent.max_turns", u64::from(self.agent.max_turns)),
             (
                 "agent.max_runs_per_issue",
                 u64::from(self.agent.max_runs_per_issue),

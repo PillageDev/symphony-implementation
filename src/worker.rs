@@ -176,7 +176,9 @@ impl Worker {
     async fn run_turns(&mut self, session: &mut Session, prompt: &str) -> Result<RunOutcome> {
         let can_deliver = self.config.tracker.completion_state().is_some()
             && delivery::repository(&self.config, &self.issue).is_some();
-        for turn in 0..self.config.agent.max_turns {
+        let turn_limit = self.config.agent.max_turns;
+        let mut turn = 0u32;
+        while turn_limit == 0 || turn < turn_limit {
             let guidance = if turn == 0 { prompt } else { CONTINUE };
             let delivery_guidance;
             let guidance = if can_deliver {
@@ -185,8 +187,9 @@ impl Worker {
             } else {
                 guidance
             };
+            turn = turn.saturating_add(1);
             self.monitor.diagnostics.phase(Phase::Turn);
-            self.monitor.diagnostics.turn(turn + 1);
+            self.monitor.diagnostics.turn(turn);
             session.turn(guidance, &self.cancel).await?;
             if can_deliver && session.delivery_requested() && !self.cancel.is_cancelled() {
                 return Ok(RunOutcome::Deliver);
