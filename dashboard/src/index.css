@@ -139,7 +139,11 @@
   inset-block: auto 13px; inset-inline: 9px auto;
 }
 [data-collapsible="icon"] .workspace-toggle[data-sign-out="true"] { inset-block-end: 72px; }
-[data-collapsible="icon"] .workspace-sidebar-footer [data-slot="sidebar-menu-button"] { justify-content: center; }
+[data-collapsible="icon"] .workspace-sidebar-footer [data-slot="sidebar-menu-button"] {
+  justify-content: center;
+  margin-inline: auto;
+}
+[data-collapsible="icon"] .workspace-sidebar-footer [data-slot="sidebar-menu-button"] > span { display: none; }
 [data-collapsible="icon"] .workspace-nav-link { min-height: 32px; }
 .status-badge {
   gap: 6px; padding: 4px 8px; font-size: 11px; border-radius: 99px;
