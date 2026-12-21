@@ -1,5 +1,5 @@
 import { ArrowRight, Eye, EyeOff, GitBranch, KeyRound, RefreshCw } from "lucide-react"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import type { CSSProperties, FormEvent, ReactNode } from "react"
 import { ApiError, request, useResource } from "./api"
 import type { Snapshot } from "./api"
@@ -8,7 +8,6 @@ import { DispatchQueue, QueueSummary } from "./components/dispatch-queue"
 import { IssuePanel } from "./components/issue-panel"
 import type { IssueSelection } from "./components/issue-panel"
 import { RepositorySettingsPanel } from "./components/repository-settings"
-import { OperatorChat } from "./components/operator-chat"
 import { Alert, AlertDescription, AlertTitle } from "./components/ui/alert"
 import { Button } from "./components/ui/button"
 import { Input } from "./components/ui/input"
@@ -18,6 +17,8 @@ import { Spinner } from "./components/ui/spinner"
 import { AgentSessions } from "./components/agent-sessions"
 import { Usage } from "./components/usage"
 import { WorkspaceSidebar } from "./components/workspace-sidebar"
+
+const OperatorChat = lazy(() => import("./components/operator-chat").then(({ OperatorChat }) => ({ default: OperatorChat })))
 
 function AuthForm({ onSuccess }: { onSuccess: () => void }) {
   const [token, setToken] = useState("")
@@ -248,18 +249,22 @@ export function App() {
         {resource.error && <Notice>{resource.error.message}</Notice>}
         {actionError && <Notice>{actionError}</Notice>}
         {showDispatch && snapshot?.health?.last_error && <Notice>{snapshot.health.last_error}</Notice>}
-        <section hidden={!showRepositories} aria-label="Repository settings">
+        <section className="dashboard-view" hidden={!showRepositories} aria-label="Repository settings">
           <RepositorySettingsPanel snapshot={snapshot} connected={connected}
             heading={(action) => <PageHeading title="Repositories">{action}</PageHeading>}
             onReload={() => setRevision((value) => value + 1)}
             onUnauthorized={() => { setLocked(true); setSelection(null) }} />
         </section>
-        <section hidden={!showChat} aria-label="Operator chat">
-          <OperatorChat available={snapshot?.chat_available === true} connected={connected} snapshot={snapshot} now={now}
-            onThreadCount={setThreadCount} onIssue={selectIssue}
-            onUnauthorized={lockDashboard} />
+        <section className="dashboard-view" hidden={!showChat} aria-label="Operator chat">
+          <Suspense fallback={<p className="m-6 flex items-center gap-2 text-sm text-muted-foreground" role="status">
+            <Spinner aria-hidden="true" /> Loading threads…
+          </p>}>
+            <OperatorChat active={showChat} available={snapshot?.chat_available === true} connected={connected} snapshot={snapshot} now={now}
+              onThreadCount={setThreadCount} onIssue={selectIssue}
+              onUnauthorized={lockDashboard} />
+          </Suspense>
         </section>
-        {showDispatch && <div className="dispatch-stack">
+        {showDispatch && <div className="dispatch-stack dashboard-view">
           {snapshot?.repository_settings?.awaiting_routes && <Alert>
             <GitBranch aria-hidden="true" />
             <AlertTitle>Dispatch is waiting for a repository route</AlertTitle>
@@ -272,10 +277,14 @@ export function App() {
             reachable={connected} pending={pending} onSelect={selectIssue}
             onDispatch={(identifier) => void dispatchAction({ identifier })} />
         </div>}
-        {hash === "#sessions" && <AgentSessions snapshot={snapshot} loading={resource.status === "loading" && !snapshot} now={now} onSelect={selectIssue}
-          heading={(action) => <PageHeading title="Agent sessions">{action}</PageHeading>} />}
-        {hash === "#usage" && <Usage snapshot={snapshot} onSelect={selectIssue}
-          heading={(action) => <PageHeading title="Usage & limits">{action}</PageHeading>} />}
+        {hash === "#sessions" && <div className="dashboard-view">
+          <AgentSessions snapshot={snapshot} loading={resource.status === "loading" && !snapshot} now={now} onSelect={selectIssue}
+            heading={(action) => <PageHeading title="Agent sessions">{action}</PageHeading>} />
+        </div>}
+        {hash === "#usage" && <div className="dashboard-view">
+          <Usage snapshot={snapshot} onSelect={selectIssue}
+            heading={(action) => <PageHeading title="Usage & limits">{action}</PageHeading>} />
+        </div>}
         <IssuePanel selection={selection} now={now} onClose={() => setSelection(null)} restoreFocus={() => {
           if (issueTrigger.current?.isConnected && issueTrigger.current.getClientRects().length) issueTrigger.current.focus()
           else main.current?.focus()

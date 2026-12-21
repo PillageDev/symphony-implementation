@@ -66,6 +66,10 @@
   --accent: #202531;
   --border: #252935;
   --muted-foreground: #9ca3af;
+  --motion-fast: 130ms;
+  --motion-panel: 210ms;
+  --motion-drawer: 270ms;
+  --motion-ease: cubic-bezier(0.16, 1, 0.3, 1);
   --mint: #34d399;
   --blue: #60a5fa;
   --amber: #fbbf24;
@@ -408,6 +412,41 @@
   .queue-metric { min-height: 0; }
   .page-heading h1 { font-size: 1.4rem; }
 }
+@keyframes dashboard-enter {
+  from { opacity: .62; translate: 0 5px; }
+}
+@keyframes menu-in {
+  from { opacity: 0; scale: .97; }
+}
+@keyframes motion-in {
+  from { opacity: 0; }
+}
+@keyframes motion-out {
+  to { opacity: 0; }
+}
+
+.dashboard-view:not([hidden]), .dispatch-page > .page-heading, .auth-panel {
+  animation: dashboard-enter var(--motion-panel) var(--motion-ease) both;
+}
+.dashboard-view[aria-label="Operator chat"] {
+  animation-name: motion-in;
+}
+[data-slot="tabs-content"][data-state="active"] { animation: motion-in var(--motion-panel) ease both; }
+.workspace-nav-link, .segmented button { transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease; }
+.workspace-shell [data-slot="sidebar-gap"], .workspace-shell [data-slot="sidebar-container"] {
+  transition-duration: var(--motion-drawer);
+  transition-timing-function: var(--motion-ease);
+}
+[data-slot="sheet-content"]:is([data-state="open"], [data-state="closed"]) { animation-timing-function: var(--motion-ease); }
+[data-slot="sheet-content"][data-state="open"] { animation-duration: var(--motion-drawer); }
+[data-slot="sheet-content"][data-state="closed"] { animation-duration: var(--motion-fast); }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
+  .dashboard-view, .dispatch-page > .page-heading, .auth-panel, .thread-assistant,
+  .threads-drawer-content, :is(.thread-menu, .thread-dialog, [data-slot="sheet-content"])[data-state="open"] {
+    animation-name: motion-in !important;
+  }
+  [data-slot="sheet-content"][data-state="closed"] { animation-name: motion-out !important; }
+  .threads-drawer-content { translate: none !important; }
 }
