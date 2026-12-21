@@ -1,6 +1,7 @@
 use crate::{
-    config::Config,
+    config::{Config, GitHubRepository},
     process::{ProcessGroup, shell, sync_directory},
+    tracker::Issue,
 };
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
@@ -13,32 +14,52 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 
 const LOCK_DIRECTORY: &str = "+symphony-locks";
+const REPOSITORY_DIRECTORY: &str = "+symphony-repositories";
+const CLONE_REPOSITORY: &str = r#"
+set -eu
+GIT_TERMINAL_PROMPT=0 git -c protocol.allow=never -c protocol.https.allow=always \
+  -c http.followRedirects=false clone -- "$SYMPHONY_REPOSITORY" .
+printf '%s\n' '/.symphony-tmp/' >> .git/info/exclude
+"#;
 
 pub struct Workspace {
     pub path: PathBuf,
     root: PathBuf,
     issue_id: String,
     identifier: String,
-    _lease: File,
+    repository: Option<GitHubRepository>,
+    _lease: Arc<File>,
 }
 
 impl Workspace {
     pub async fn prepare(
         config: &Config,
-        issue_id: &str,
-        identifier: &str,
+        issue: &Issue,
         cancel: &CancellationToken,
     ) -> Result<Self> {
         ensure!(!cancel.is_cancelled(), "workspace_cancelled");
-        let root =
+        let base =
             open_root(&config.workspace.root, true)?.context("workspace root was not created")?;
-        let key = workspace_key(identifier);
-        let lease = workspace_lease(&root, &key)?;
+        let issue_key = workspace_key(&issue.identifier);
+        let lease_key = if issue.repository.is_some() {
+            repository_lease_key(&issue.id)
+        } else {
+            issue_key.clone()
+        };
+        let lease = Arc::new(workspace_lease(&base, &lease_key)?);
+        let (root, key) = match &issue.repository {
+            Some(repository) => (
+                routed_root(&base, &issue.id, true)?.context("repository area was not created")?,
+                repository.directory(),
+            ),
+            None => (base, issue_key),
+        };
         let path = root.join(&key);
         let marker = pending_marker(&root, &key)?;
         let incomplete = match fs::symlink_metadata(&marker) {
@@ -84,26 +105,36 @@ impl Workspace {
         let workspace = Self {
             path,
             root,
-            issue_id: issue_id.into(),
-            identifier: identifier.into(),
+            issue_id: issue.id.clone(),
+            identifier: issue.identifier.clone(),
+            repository: issue.repository.clone(),
             _lease: lease,
         };
         workspace.validated_path()?;
         if created {
-            let result = workspace
-                .hook(
-                    config,
-                    "after_create",
-                    config.hooks.after_create.as_deref(),
-                    cancel,
-                )
-                .await
-                .and_then(|()| workspace.validated_path().map(|_| ()));
+            let result = async {
+                if workspace.repository.is_some() {
+                    workspace
+                        .hook(config, "repository_clone", Some(CLONE_REPOSITORY), cancel)
+                        .await?;
+                }
+                workspace
+                    .hook(
+                        config,
+                        "after_create",
+                        config.hooks.after_create.as_deref(),
+                        cancel,
+                    )
+                    .await?;
+                workspace.validated_path()?;
+                Ok(())
+            }
+            .await;
             if let Err(error) = result {
                 if let Err(cleanup) = workspace.delete_directory() {
                     tracing::warn!(
-                        issue_id,
-                        issue_identifier = identifier,
+                        issue_id = %issue.id,
+                        issue_identifier = %issue.identifier,
                         error = %cleanup,
                         "Failed to clean up partially prepared workspace"
                     );
@@ -165,12 +196,78 @@ impl Workspace {
             .await;
     }
 
-    pub async fn remove(config: &Config, issue_id: &str, identifier: &str) -> Result<()> {
-        let Some(root) = open_root(&config.workspace.root, false)? else {
+    pub fn routed_issue_ids(config: &Config) -> Result<Vec<String>> {
+        let Some(base) = open_root(&config.workspace.root, false)? else {
+            return Ok(Vec::new());
+        };
+        let directory = base.join(REPOSITORY_DIRECTORY);
+        if !ensure_directory(&directory, false)? {
+            return Ok(Vec::new());
+        }
+        let mut ids = Vec::new();
+        for entry in directory.read_dir()? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && let Ok(id) = entry.file_name().into_string()
+                && workspace_key(&id) == id
+            {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
+    pub async fn remove(config: &Config, issue: &Issue) -> Result<()> {
+        let Some(base) = open_root(&config.workspace.root, false)? else {
             return Ok(());
         };
-        let key = workspace_key(identifier);
-        let path = root.join(&key);
+        let key = workspace_key(&issue.identifier);
+        if routed_root(&base, &issue.id, false)?.is_some() {
+            let lease = Arc::new(workspace_lease(&base, &repository_lease_key(&issue.id))?);
+            if let Some(root) = routed_root(&base, &issue.id, false)? {
+                for entry in root.read_dir()? {
+                    let entry = entry?;
+                    let key = entry
+                        .file_name()
+                        .into_string()
+                        .ok()
+                        .context("invalid repository workspace directory")?;
+                    if key == LOCK_DIRECTORY {
+                        continue;
+                    }
+                    let repository = GitHubRepository::parse(&key.replace('+', "/"))
+                        .filter(|repository| repository.directory() == key)
+                        .context("invalid repository workspace directory")?;
+                    Self::remove_at(config, issue, &root, &key, Some(repository), lease.clone())
+                        .await?;
+                }
+                let markers = root.join(LOCK_DIRECTORY);
+                if ensure_directory(&markers, false)? {
+                    fs::remove_dir_all(&markers)?;
+                }
+                fs::remove_dir(&root)?;
+                sync_parent(&root)?;
+            }
+        }
+        match fs::symlink_metadata(base.join(&key)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context("cannot inspect issue workspace"),
+            Ok(_) => {
+                let lease = Arc::new(workspace_lease(&base, &key)?);
+                Self::remove_at(config, issue, &base, &key, None, lease).await
+            }
+        }
+    }
+
+    async fn remove_at(
+        config: &Config,
+        issue: &Issue,
+        root: &Path,
+        key: &str,
+        repository: Option<GitHubRepository>,
+        lease: Arc<File>,
+    ) -> Result<()> {
+        let path = root.join(key);
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error).context("cannot inspect issue workspace"),
@@ -178,10 +275,11 @@ impl Workspace {
         }
         let workspace = Self {
             path,
-            _lease: workspace_lease(&root, &key)?,
-            root,
-            issue_id: issue_id.into(),
-            identifier: identifier.into(),
+            _lease: lease,
+            root: root.to_owned(),
+            issue_id: issue.id.clone(),
+            identifier: issue.identifier.clone(),
+            repository,
         };
         let _ = workspace
             .hook(
@@ -192,7 +290,7 @@ impl Workspace {
             )
             .await;
         workspace.delete_directory()?;
-        let marker = pending_marker(&workspace.root, &key)?;
+        let marker = pending_marker(&workspace.root, key)?;
         if marker.is_file() {
             fs::remove_file(&marker)?;
             sync_parent(&marker)?;
@@ -260,9 +358,14 @@ impl Workspace {
             .secret_env
             .iter()
             .any(|name| name == "SYMPHONY_REPOSITORY")
-            && let Some(repository) = std::env::var_os("SYMPHONY_REPOSITORY")
         {
-            command.env("SYMPHONY_REPOSITORY", repository);
+            if let Some(repository) = &self.repository {
+                command
+                    .env("SYMPHONY_REPOSITORY", repository.url())
+                    .env("SYMPHONY_MANAGED_REPOSITORY", "1");
+            } else if let Some(repository) = std::env::var_os("SYMPHONY_REPOSITORY") {
+                command.env("SYMPHONY_REPOSITORY", repository);
+            }
         }
         command
             .stdin(Stdio::null())
@@ -285,6 +388,43 @@ impl Workspace {
         let status = result?;
         ensure!(status.success(), "workspace hook exited with {status}");
         Ok(())
+    }
+}
+
+fn routed_root(base: &Path, issue_id: &str, create: bool) -> Result<Option<PathBuf>> {
+    let directory = base.join(REPOSITORY_DIRECTORY);
+    if !ensure_directory(&directory, create)? {
+        return Ok(None);
+    }
+    let root = directory.join(workspace_key(issue_id));
+    Ok(ensure_directory(&root, create)?.then_some(root))
+}
+
+fn repository_lease_key(issue_id: &str) -> String {
+    format!("+{}", workspace_key(issue_id))
+}
+
+fn ensure_directory(path: &Path, create: bool) -> Result<bool> {
+    if create {
+        match DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => sync_parent(path)?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).context("cannot create repository workspace directory");
+            }
+        }
+    }
+    match safe_directory(path) {
+        Ok(()) => Ok(true),
+        Err(error)
+            if !create
+                && error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error).context("unsafe repository workspace directory"),
     }
 }
 
@@ -391,15 +531,10 @@ fn workspace_lease(root: &Path, key: &str) -> Result<File> {
 }
 
 fn pending_marker(root: &Path, key: &str) -> Result<PathBuf> {
-    let directory = root.join(LOCK_DIRECTORY).join("+pending");
-    match DirBuilder::new().mode(0o700).create(&directory) {
-        Ok(()) => sync_parent(&directory)?,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => {
-            return Err(error).context("cannot create workspace initialization directory");
-        }
-    }
-    safe_directory(&directory).context("unsafe workspace initialization directory")?;
+    let locks = root.join(LOCK_DIRECTORY);
+    ensure_directory(&locks, true)?;
+    let directory = locks.join("+pending");
+    ensure_directory(&directory, true)?;
     Ok(directory.join(key))
 }
 

@@ -10,6 +10,8 @@ use anyhow::{Context, Result, ensure};
 use chrono::{NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::config::{MAX_REPOSITORY_SETTINGS_BYTES, RepositoryRoutes, validate_repository_routes};
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct UsageTotals {
     pub budget_day: NaiveDate,
@@ -93,7 +95,36 @@ impl Ledger {
     }
 
     pub fn save(&self, totals: UsageTotals) -> Result<()> {
-        let pending = self.root.join("usage.pending");
+        self.write_json("usage", &totals)
+    }
+
+    pub fn load_repository_routes(&self) -> Result<Option<RepositoryRoutes>> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.root.join("repositories.json"))
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("could not open saved repository routes"),
+        };
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.is_file() && metadata.len() <= MAX_REPOSITORY_SETTINGS_BYTES as u64,
+            "invalid repository settings file"
+        );
+        let routes: std::collections::BTreeMap<String, String> =
+            serde_json::from_reader(file.take(MAX_REPOSITORY_SETTINGS_BYTES as u64))
+                .context("could not read saved repository routes")?;
+        validate_repository_routes(routes).map(Some)
+    }
+
+    pub fn save_repository_routes(&self, routes: &RepositoryRoutes) -> Result<()> {
+        self.write_json("repositories", routes)
+    }
+
+    fn write_json(&self, name: &str, value: &impl Serialize) -> Result<()> {
+        let pending = self.root.join(format!("{name}.pending"));
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -101,10 +132,10 @@ impl Ledger {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&pending)?;
-        serde_json::to_writer(&mut file, &totals)?;
+        serde_json::to_writer(&mut file, value)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
-        fs::rename(pending, self.root.join("usage.json"))?;
+        fs::rename(pending, self.root.join(format!("{name}.json")))?;
         crate::process::sync_directory(&self.root)?;
         Ok(())
     }

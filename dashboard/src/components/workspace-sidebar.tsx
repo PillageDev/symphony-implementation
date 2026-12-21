@@ -1,4 +1,4 @@
-import { Gauge, LayoutDashboard, LogOut, Server, Terminal } from "lucide-react"
+import { Gauge, GitBranch, LayoutDashboard, LogOut, Server, Terminal } from "lucide-react"
 
 import { Brand, StatusBadge } from "./operations"
 import {
@@ -10,6 +10,7 @@ const navigation = [
   { href: "#overview", label: "Dispatch", icon: LayoutDashboard },
   { href: "#sessions", label: "Sessions", icon: Terminal },
   { href: "#usage", label: "Usage", icon: Gauge },
+  { href: "#repositories", label: "Repositories", icon: GitBranch },
 ]
 
 export function WorkspaceSidebar({ hash, connectionLabel, connectionTone, canSignOut, pending, onSignOut }: {

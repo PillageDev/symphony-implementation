@@ -55,6 +55,9 @@ export function IssuePanel({ selection, now, onClose, restoreFocus }: {
                   </div>
                   <dl className="detail-properties">
                     {details.issue_id && <div><dt>Tracker issue ID</dt><dd>{details.issue_id}</dd></div>}
+                    {details.repository && <div><dt>Repository</dt><dd>
+                      <a className="underline underline-offset-2" href={`https://github.com/${details.repository.split("/").map(encodeURIComponent).join("/")}`} target="_blank" rel="noreferrer">{details.repository}</a>
+                    </dd></div>}
                     {running && <>
                       <div><dt>Tracker state</dt><dd>{running.state}</dd></div>
                       <div><dt>Session ID</dt><dd>{running.session_id || "Starting"}</dd></div>

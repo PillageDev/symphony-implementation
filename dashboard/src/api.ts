@@ -11,6 +11,7 @@ interface IssueSummary {
   issue_identifier: string
   issue_title?: string
   issue_url?: string | null
+  repository?: string | null
 }
 
 export interface RunningIssue extends IssueSummary {
@@ -41,6 +42,7 @@ export interface DispatchQueueSnapshot {
   captured_at: string
   stale: boolean
   count: number
+  repository_blocked?: number
   issues: (IssueSummary & { state: string; priority?: number | null })[]
 }
 
@@ -48,6 +50,19 @@ export interface RunFlow {
   started: number
   ended: number
   window_seconds: number
+}
+
+export interface RepositorySettings {
+  version: string
+  source: "dashboard" | "workflow" | "default"
+  awaiting_routes: boolean
+  required_labels: string[]
+}
+
+export interface RepositoryConfiguration {
+  generated_at: string
+  repository_routes: Record<string, string>
+  repository_settings: RepositorySettings
 }
 
 export interface Snapshot {
@@ -65,6 +80,7 @@ export interface Snapshot {
     last_poll_at?: string | null
     last_error?: string | null
     tracker: string
+    tracker_scope?: "project" | "workspace"
     poll_interval_ms: number
   }
   limits?: {
@@ -76,6 +92,8 @@ export interface Snapshot {
     budget_day?: string
   }
   recent_events?: ActivityEvent[]
+  repository_routes?: Record<string, string>
+  repository_settings?: RepositorySettings
 }
 
 export interface IssueDetails extends Partial<IssueSummary> {

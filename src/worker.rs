@@ -68,13 +68,7 @@ pub struct Worker {
 impl Worker {
     pub async fn run(mut self) -> Result<()> {
         let prompt = self.config.render_prompt(&self.issue, self.attempt)?;
-        let workspace = Workspace::prepare(
-            &self.config,
-            &self.issue.id,
-            &self.issue.identifier,
-            &self.cancel,
-        )
-        .await?;
+        let workspace = Workspace::prepare(&self.config, &self.issue, &self.cancel).await?;
         self.monitor
             .update(|data| data.workspace = Some(workspace.path.clone()));
         let result = match workspace.before_run(&self.config, &self.cancel).await {
@@ -138,7 +132,7 @@ impl Worker {
             };
             self.monitor
                 .update(|data| data.latest_issue = Some(issue.clone()));
-            if !is_runnable(&self.config, &issue) {
+            if issue.repository != self.issue.repository || !is_runnable(&self.config, &issue) {
                 break;
             }
             self.issue = issue;

@@ -1,4 +1,4 @@
-import { ArrowRight, LockKeyhole, RefreshCw } from "lucide-react"
+import { ArrowRight, GitBranch, LockKeyhole, RefreshCw } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import type { CSSProperties, FormEvent } from "react"
 import { ApiError, request, useResource } from "./api"
@@ -8,6 +8,8 @@ import { ActivityPanel, Brand, IssueSessions, Notice, OperationsSide, StatusBadg
 import { DispatchQueue, QueueSummary } from "./components/dispatch-queue"
 import { IssuePanel } from "./components/issue-panel"
 import type { IssueSelection } from "./components/issue-panel"
+import { RepositorySettingsPanel } from "./components/repository-settings"
+import { Alert, AlertDescription, AlertTitle } from "./components/ui/alert"
 import { Button } from "./components/ui/button"
 import { Card } from "./components/ui/card"
 import { Input } from "./components/ui/input"
@@ -82,6 +84,7 @@ export function App() {
   const resource = useResource<Snapshot>(locked ? null : "state", revision)
   const snapshot = resource.data
   const needsAuth = locked || resource.status === "unauthorized"
+  const showRepositories = hash === "#repositories"
 
   useEffect(() => {
     const interval = setInterval(() => {
@@ -94,6 +97,14 @@ export function App() {
       window.removeEventListener("hashchange", updateHash)
     }
   }, [])
+
+  useEffect(() => {
+    if (hash === "#repositories") {
+      main.current?.scrollIntoView({ block: "start" })
+    } else if (hash === "#sessions" || hash === "#usage") {
+      document.getElementById(hash.slice(1))?.scrollIntoView({ block: "start" })
+    }
+  }, [hash])
 
   useEffect(() => {
     if (!refreshMessage) return
@@ -164,7 +175,7 @@ export function App() {
 
   return (
     <SidebarProvider className="workspace-shell" style={{ "--sidebar-width": "12.25rem", "--sidebar-width-icon": "3.5rem" } as CSSProperties}>
-      <a href="#overview" className="skip-link">Skip to content</a>
+      <a href={showRepositories ? "#repositories" : "#overview"} className="skip-link">Skip to content</a>
       <WorkspaceSidebar
         hash={hash}
         connectionLabel={connectionLabel}
@@ -179,41 +190,57 @@ export function App() {
             <div className="page-title-line">
               <SidebarTrigger className="workspace-trigger" aria-label="Toggle navigation" />
               <Separator orientation="vertical" className="heading-separator" />
-              <h1>Dispatch</h1>
+              <h1>{showRepositories ? "Repositories" : "Dispatch"}</h1>
               <div className="mobile-connection"><StatusBadge tone={connectionTone}>{connectionLabel}</StatusBadge></div>
             </div>
-            <p>{snapshot ? <>Snapshot at <time dateTime={snapshot.generated_at}>{time(snapshot.generated_at)}</time></> : "Waiting for the first service snapshot"}</p>
+            <p>{showRepositories
+              ? snapshot?.health?.tracker_scope === "workspace" ? "Entire Linear workspace" : "Configure the repositories Symphony works in."
+              : snapshot ? <>Snapshot at <time dateTime={snapshot.generated_at}>{time(snapshot.generated_at)}</time></> : "Waiting for the first service snapshot"}</p>
           </div>
-          <div className="refresh-controls">
+          {!showRepositories && <div className="refresh-controls">
             <Button type="button" className="refresh-button" disabled={pending} onClick={refreshTracker}>
               {pending ? <Spinner aria-hidden="true" /> : <RefreshCw size={16} aria-hidden="true" />}
               {pending ? "Queuing…" : "Refresh tracker"}
             </Button>
             <span className="refresh-message" role="status">{refreshMessage}</span>
-          </div>
+          </div>}
         </header>
         {resource.error && <Notice>{resource.error.message}</Notice>}
-        {actionError && <Notice>{actionError}</Notice>}
-        <QueueSummary snapshot={snapshot} reachable={connected} />
-        <div className="dispatch-layout">
-          <div className="dispatch-main">
-            <DispatchQueue
-              snapshot={snapshot}
-              loading={resource.status === "loading" && !snapshot}
-              reachable={connected}
-            />
-            <IssueSessions snapshot={snapshot} loading={resource.status === "loading"} now={now} onSelect={selectIssue} />
+        <section id="repositories" tabIndex={-1} className={showRepositories ? "scroll-mt-4" : "hidden"} aria-label="Repository settings">
+          <RepositorySettingsPanel snapshot={snapshot} connected={connected}
+            onReload={() => setRevision((value) => value + 1)}
+            onUnauthorized={() => { setLocked(true); setSelection(null) }} />
+        </section>
+        <div className={showRepositories ? "hidden" : "contents"}>
+          {actionError && <Notice>{actionError}</Notice>}
+          {snapshot?.repository_settings?.awaiting_routes && <Alert className="mb-4">
+            <GitBranch aria-hidden="true" />
+            <AlertTitle>Dispatch is waiting for a repository route</AlertTitle>
+            <AlertDescription>
+              <a className="font-medium text-primary underline underline-offset-3" href="#repositories">Configure repositories</a>
+            </AlertDescription>
+          </Alert>}
+          <QueueSummary snapshot={snapshot} reachable={connected} />
+          <div className="dispatch-layout">
+            <div className="dispatch-main">
+              <DispatchQueue
+                snapshot={snapshot}
+                loading={resource.status === "loading" && !snapshot}
+                reachable={connected}
+              />
+              <IssueSessions snapshot={snapshot} loading={resource.status === "loading"} now={now} onSelect={selectIssue} />
+            </div>
+            <aside className="dispatch-side" aria-label="Operations status">
+              <OperationsSide snapshot={snapshot} />
+              <ActivityPanel snapshot={snapshot} onSelect={selectIssue} />
+            </aside>
           </div>
-          <aside className="dispatch-side" aria-label="Operations status">
-            <OperationsSide snapshot={snapshot} />
-            <ActivityPanel snapshot={snapshot} onSelect={selectIssue} />
-          </aside>
+          <UsagePanel snapshot={snapshot} />
+          <IssuePanel selection={selection} now={now} onClose={() => setSelection(null)} restoreFocus={() => {
+            if (issueTrigger.current?.isConnected) issueTrigger.current.focus()
+            else main.current?.focus()
+          }} />
         </div>
-        <UsagePanel snapshot={snapshot} />
-        <IssuePanel selection={selection} now={now} onClose={() => setSelection(null)} restoreFocus={() => {
-          if (issueTrigger.current?.isConnected) issueTrigger.current.focus()
-          else main.current?.focus()
-        }} />
       </SidebarInset>
     </SidebarProvider>
   )

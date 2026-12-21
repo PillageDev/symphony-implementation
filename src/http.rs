@@ -17,16 +17,22 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::{net::TcpListener, sync::watch};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot, watch},
+};
 
-use crate::orchestrator::{Refresh, Snapshot};
+use crate::{
+    config::{MAX_REPOSITORY_SETTINGS_BYTES, validate_repository_routes},
+    orchestrator::{Refresh, RepositoryUpdate, RepositoryUpdateError, Snapshot},
+};
 
 const COOKIE: &str = "symphony_session";
 const SESSION_AGE: Duration = Duration::from_secs(8 * 60 * 60);
@@ -36,6 +42,7 @@ const MAX_SESSIONS: usize = 128;
 struct AppState {
     snapshots: watch::Receiver<Arc<Snapshot>>,
     refresh: Arc<Refresh>,
+    repository_updates: mpsc::Sender<RepositoryUpdate>,
     assets: PathBuf,
     auth: Arc<Auth>,
 }
@@ -50,6 +57,7 @@ pub async fn bind(
     port: u16,
     snapshots: watch::Receiver<Arc<Snapshot>>,
     refresh: Arc<Refresh>,
+    repository_updates: mpsc::Sender<RepositoryUpdate>,
 ) -> Result<(TcpListener, Router)> {
     let token = env::var("SYMPHONY_DASHBOARD_TOKEN").unwrap_or_default();
     let token = token.trim();
@@ -64,6 +72,7 @@ pub async fn bind(
     let state = AppState {
         snapshots,
         refresh,
+        repository_updates,
         assets: env::var_os("SYMPHONY_DASHBOARD_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("dashboard/dist")),
@@ -76,6 +85,10 @@ pub async fn bind(
         .route("/state", get(state_view))
         .route("/{identifier}", get(issue_view))
         .route("/refresh", post(refresh_now))
+        .route(
+            "/settings/repositories",
+            put(update_repositories).layer(DefaultBodyLimit::max(MAX_REPOSITORY_SETTINGS_BYTES)),
+        )
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .route("/auth", post(sign_in).delete(sign_out))
         .fallback(not_found)
@@ -130,6 +143,83 @@ async fn refresh_now(State(app): State<AppState>) -> Response {
         })),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+struct RepositoryRouteInput {
+    label: String,
+    repository: String,
+}
+
+#[derive(Deserialize)]
+struct RepositorySettingsInput {
+    version: String,
+    routes: Vec<RepositoryRouteInput>,
+}
+
+async fn update_repositories(
+    State(app): State<AppState>,
+    request: Result<Json<RepositorySettingsInput>, JsonRejection>,
+) -> Response {
+    let Json(request) = match request {
+        Ok(request) => request,
+        Err(error) => {
+            return api_error(
+                error.status(),
+                "invalid_request",
+                "Send a repository settings version and route list",
+            );
+        }
+    };
+    let routes = match validate_repository_routes(
+        request
+            .routes
+            .into_iter()
+            .map(|route| (route.label, route.repository)),
+    ) {
+        Ok(routes) => routes,
+        Err(error) => {
+            return api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_repository_routes",
+                &error.to_string(),
+            );
+        }
+    };
+    let (reply, result) = oneshot::channel();
+    if app
+        .repository_updates
+        .try_send(RepositoryUpdate {
+            version: request.version,
+            routes,
+            reply,
+        })
+        .is_err()
+    {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "settings_unavailable",
+            "Repository settings are busy. Try again.",
+        );
+    }
+    match tokio::time::timeout(Duration::from_secs(8), result).await {
+        Ok(Ok(Ok(saved))) => Json(saved).into_response(),
+        Ok(Ok(Err(RepositoryUpdateError::Conflict))) => api_error(
+            StatusCode::CONFLICT,
+            "repository_settings_changed",
+            "Repository settings changed. Load the latest settings before saving.",
+        ),
+        Ok(Ok(Err(RepositoryUpdateError::Storage))) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "repository_storage_error",
+            "Could not confirm that repository settings were saved. Check the current settings before retrying.",
+        ),
+        _ => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "settings_unavailable",
+            "Could not confirm the save. Check the current settings before retrying.",
+        ),
+    }
 }
 
 async fn health(State(app): State<AppState>) -> Response {

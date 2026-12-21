@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use serde_yaml_ng::{Mapping, Value};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     env, fs,
     io::Read,
     net::{IpAddr, Ipv4Addr},
@@ -36,7 +36,7 @@ pub struct Tracker {
     pub provider: Mapping,
     pub endpoint: String,
     pub api_key: String,
-    pub project_slug: String,
+    pub project_slug: Option<String>,
     pub assignee: Option<String>,
     pub active_states: Vec<String>,
     pub terminal_states: Vec<String>,
@@ -61,6 +61,61 @@ impl Default for Polling {
 #[derive(Clone)]
 pub struct WorkspaceConfig {
     pub root: PathBuf,
+    pub repositories: RepositoryRoutes,
+    pub dashboard_routes: bool,
+}
+
+pub type RepositoryRoutes = BTreeMap<String, GitHubRepository>;
+pub const MAX_REPOSITORY_SETTINGS_BYTES: usize = 256 * 1024;
+
+impl WorkspaceConfig {
+    pub fn repository_for_labels<'a>(
+        &self,
+        labels: impl IntoIterator<Item = &'a String>,
+    ) -> Option<&GitHubRepository> {
+        let mut matches = labels
+            .into_iter()
+            .filter_map(|label| self.repositories.get(label));
+        matches
+            .next()
+            .filter(|first| matches.all(|other| other == *first))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct GitHubRepository(String);
+
+impl GitHubRepository {
+    pub fn parse(slug: &str) -> Option<Self> {
+        let (owner, name) = slug.split_once('/')?;
+        (owner.len() <= 39
+            && owner
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && owner
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && owner
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            && !matches!(name, "" | "." | "..")
+            && name.len() <= 100
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)))
+        .then(|| Self(slug.to_ascii_lowercase()))
+    }
+
+    pub fn url(&self) -> String {
+        format!("https://github.com/{}.git", self.0)
+    }
+
+    pub fn directory(&self) -> String {
+        self.0.replace('/', "+")
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -122,6 +177,8 @@ pub struct Codex {
     pub turn_timeout_ms: u64,
     pub read_timeout_ms: u64,
     pub stall_timeout_ms: i64,
+    #[serde(skip)]
+    pub base_url: Option<String>,
 }
 
 impl Default for Codex {
@@ -134,6 +191,7 @@ impl Default for Codex {
             turn_timeout_ms: 3_600_000,
             read_timeout_ms: 5_000,
             stall_timeout_ms: 300_000,
+            base_url: None,
         }
     }
 }
@@ -180,6 +238,7 @@ struct RawTracker {
 #[serde(default)]
 struct RawWorkspace {
     root: Option<String>,
+    repositories: Option<Value>,
 }
 
 impl Config {
@@ -192,6 +251,7 @@ impl Config {
         let raw: FrontMatter = serde_yaml_ng::from_value(Value::Mapping(mapping))
             .map_err(|error| yaml_error("invalid workflow setting", &error))?;
         let mut codex = raw.codex;
+        codex.base_url = ai_base_url()?;
         if !explicit_turn_sandbox && codex.thread_sandbox == "workspace-write" {
             codex.turn_sandbox_policy = Some(json!({
                 "type": "workspaceWrite",
@@ -206,6 +266,8 @@ impl Config {
             polling: raw.polling,
             workspace: WorkspaceConfig {
                 root: workspace_root(path, raw.workspace.root.as_deref())?,
+                repositories: repository_routes(raw.workspace.repositories)?,
+                dashboard_routes: false,
             },
             hooks: raw.hooks,
             agent: raw.agent,
@@ -240,11 +302,27 @@ impl Config {
     pub fn validate_dispatch(&self) -> Result<()> {
         self.validate_ranges()?;
         self.tracker.validate()?;
+        if self.tracker.project_slug.is_none() {
+            ensure!(
+                !self.tracker.required_labels.is_empty()
+                    && self
+                        .tracker
+                        .required_labels
+                        .iter()
+                        .all(|label| !label.trim().is_empty()),
+                "invalid_tracker_config: workspace-wide polling requires tracker.required_labels"
+            );
+        }
         ensure!(
             !self.codex.command.trim().is_empty(),
             "workflow_parse_error: codex.command cannot be empty"
         );
         Ok(())
+    }
+
+    pub fn awaiting_repository_routes(&self) -> bool {
+        self.workspace.repositories.is_empty()
+            && (self.workspace.dashboard_routes || self.tracker.project_slug.is_none())
     }
 
     pub fn render_prompt(&self, issue: &impl Serialize, attempt: Option<u32>) -> Result<String> {
@@ -309,7 +387,8 @@ impl Tracker {
                 .unwrap_or_else(|| LINEAR_ENDPOINT.into()),
             project_slug: provider_string(&provider, "project_slug")?
                 .map(string_value)
-                .unwrap_or_default(),
+                .map(|slug| slug.trim().to_owned())
+                .filter(|slug| !slug.is_empty()),
             assignee: provider_string(&provider, "assignee")?.map(string_value),
             provider,
             api_key,
@@ -341,10 +420,6 @@ impl Tracker {
         ensure!(
             self.api_key.bytes().all(|byte| byte.is_ascii_graphic()),
             "invalid_tracker_config: Linear API key contains invalid characters"
-        );
-        ensure!(
-            !self.project_slug.trim().is_empty(),
-            "invalid_tracker_config: tracker.provider.project_slug is required"
         );
         if let Some(assignee) = self.assignee.as_deref() {
             ensure!(
@@ -476,6 +551,84 @@ fn string_value(value: &str) -> String {
         Some(name) => env::var(name).unwrap_or_default(),
         None => value.to_owned(),
     }
+}
+
+fn repository_routes(setting: Option<Value>) -> Result<RepositoryRoutes> {
+    let setting = match setting {
+        None => return Ok(BTreeMap::new()),
+        Some(Value::String(reference)) if env_name(&reference).is_some() => {
+            let resolved = string_value(&reference);
+            if resolved.trim().is_empty() {
+                return Ok(BTreeMap::new());
+            }
+            serde_yaml_ng::from_str(&resolved).map_err(|_| {
+                anyhow::anyhow!("workspace.repositories must be a label-to-repository map")
+            })?
+        }
+        Some(setting) => setting,
+    };
+    let mapping = setting
+        .as_mapping()
+        .context("workspace.repositories must be a label-to-repository map")?;
+    let entries = mapping
+        .iter()
+        .map(|(label, slug)| {
+            Ok((
+                label
+                    .as_str()
+                    .context("Repository routes require Linear labels")?
+                    .to_owned(),
+                slug.as_str()
+                    .context("Repository routes require GitHub owner/repo names")?
+                    .to_owned(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    validate_repository_routes(entries)
+}
+
+pub fn validate_repository_routes(
+    entries: impl IntoIterator<Item = (String, String)>,
+) -> Result<RepositoryRoutes> {
+    let mut routes = BTreeMap::new();
+    for (label, slug) in entries {
+        let label = crate::tracker::normalize_name(&label);
+        ensure!(
+            !label.is_empty() && label.len() <= 200 && !label.chars().any(char::is_control),
+            "Enter a Linear label of up to 200 bytes for each route"
+        );
+        let repository = GitHubRepository::parse(slug.trim())
+            .context("Enter a GitHub repository in owner/repo format for each route")?;
+        ensure!(
+            routes.insert(label, repository).is_none(),
+            "Use each Linear label only once"
+        );
+    }
+    Ok(routes)
+}
+
+fn ai_base_url() -> Result<Option<String>> {
+    let Some(value) = env::var_os("OPENAI_BASE_URL") else {
+        return Ok(None);
+    };
+    let value = value
+        .to_str()
+        .context("OPENAI_BASE_URL must be valid UTF-8")?
+        .trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let url = Url::parse(value).context("OPENAI_BASE_URL must be an absolute HTTP(S) URL")?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "OPENAI_BASE_URL must be an HTTP(S) URL without credentials, query or fragment"
+    );
+    Ok(Some(url.as_str().trim_end_matches('/').to_owned()))
 }
 
 fn expand_sections(mapping: &mut Mapping) -> Result<()> {

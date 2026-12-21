@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::config::Config;
+use crate::config::{Config, GitHubRepository};
 
 const PAGE_SIZE: usize = 50;
 const MAX_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
@@ -23,7 +23,7 @@ query SymphonyIssues($filter: IssueFilter!, $first: Int!, $after: String) {
       id identifier title description priority branchName url createdAt updatedAt archivedAt
       state { name }
       assignee { id email }
-      labels(first: 100) { nodes { name } }
+      labels(first: 100) { nodes { name } pageInfo { hasNextPage } }
       inverseRelations(first: 100) {
         nodes { type issue { id identifier state { name } } }
         pageInfo { hasNextPage }
@@ -47,6 +47,9 @@ pub struct Issue {
     pub url: Option<String>,
     pub assignee_id: Option<String>,
     pub labels: Vec<String>,
+    pub repository: Option<GitHubRepository>,
+    #[serde(skip)]
+    pub repository_blocked: bool,
     pub blocked_by: Vec<Blocker>,
     pub dispatchable: bool,
     pub created_at: Option<DateTime<Utc>>,
@@ -148,10 +151,19 @@ impl Tracker {
             .iter()
             .map(|state| json!({"state":{"name":{"eqIgnoreCase":state.trim()}}}))
             .collect::<Vec<_>>();
-        let filter = json!({
-            "project": {"slugId": {"eq": self.config.tracker.project_slug}},
-            "or": state_filters,
-        });
+        let states_filter = json!({"or": state_filters});
+        let filter =
+            if self.config.tracker.project_slug.is_some() {
+                self.scoped_filter(states_filter)
+            } else {
+                let filters =
+                    std::iter::once(states_filter)
+                        .chain(self.config.tracker.required_labels.iter().map(
+                            |label| json!({"labels": {"name": {"eqIgnoreCase": label.trim()}}}),
+                        ))
+                        .collect::<Vec<_>>();
+                json!({"and": filters})
+            };
         let result = tokio::time::timeout(LOOKUP_TIMEOUT, self.pages(filter, None))
             .await
             .map_err(|_| TrackerError::Timeout)??;
@@ -172,16 +184,20 @@ impl Tracker {
             let mut result = Vec::new();
             for chunk in ids.chunks(PAGE_SIZE) {
                 let requested = chunk.iter().cloned().collect::<HashSet<_>>();
-                let filter = json!({
-                    "project": {"slugId": {"eq": self.config.tracker.project_slug}},
-                    "id": {"in": chunk},
-                });
+                let filter = self.scoped_filter(json!({"id": {"in": chunk}}));
                 result.extend(self.pages(filter, Some(&requested)).await?.into_values());
             }
             Ok(result)
         })
         .await
         .map_err(|_| TrackerError::Timeout)?
+    }
+
+    fn scoped_filter(&self, mut filter: Value) -> Value {
+        if let Some(slug) = &self.config.tracker.project_slug {
+            filter["project"] = json!({"slugId": {"eq": slug}});
+        }
+        filter
     }
 
     async fn pages(
@@ -379,6 +395,18 @@ fn normalize(raw: &Value, config: &Config) -> Option<Issue> {
             (!label.is_empty()).then_some(label)
         }));
     }
+    // An incomplete label set could hide a conflicting route.
+    let repository = if raw
+        .pointer("/labels/pageInfo/hasNextPage")
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        config.workspace.repository_for_labels(&labels).cloned()
+    } else {
+        None
+    };
+    let repository_blocked = repository.is_none()
+        && (!config.workspace.repositories.is_empty() || config.awaiting_repository_routes());
     let blocked = state.trim().eq_ignore_ascii_case("todo")
         && (raw
             .pointer("/inverseRelations/pageInfo/hasNextPage")
@@ -410,6 +438,8 @@ fn normalize(raw: &Value, config: &Config) -> Option<Issue> {
         url,
         assignee_id,
         labels: labels.into_iter().collect(),
+        repository,
+        repository_blocked,
         blocked_by: blockers,
         dispatchable: !blocked && assignee_matches && raw["archivedAt"].is_null(),
         created_at: timestamp(&raw["createdAt"]),

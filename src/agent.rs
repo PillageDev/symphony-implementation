@@ -97,7 +97,7 @@ impl Session {
         cancel: &CancellationToken,
         events: EventSink,
     ) -> Result<Self> {
-        let api_key = if config.codex.command == "codex app-server" {
+        let api_key = if config.codex.command.trim() == "codex app-server" {
             ["CODEX_API_KEY", "OPENAI_API_KEY"]
                 .into_iter()
                 .find_map(|name| {
@@ -191,13 +191,24 @@ impl Session {
             })?
             .to_owned();
 
-        let command = if ephemeral_auth {
+        let base_url = config.codex.base_url.as_deref();
+        let use_gateway = base_url.is_some() && config.codex.command.trim() == "codex app-server";
+        let command = if use_gateway {
+            // An explicit gateway uses API-key auth and cannot load a saved ChatGPT session.
+            r#"exec codex -c 'cli_auth_credentials_store="ephemeral"' -c 'model_provider="openai"' -c "$SYMPHONY_CODEX_BASE_CONFIG" app-server"#
+        } else if ephemeral_auth {
             r#"exec codex -c 'cli_auth_credentials_store="ephemeral"' app-server"#
         } else {
             &config.codex.command
         };
         let mut command = process::shell(workspace, command, &config.tracker.secret_env);
-        if ephemeral_auth {
+        if let Some(url) = base_url {
+            command.env("OPENAI_BASE_URL", url).env(
+                "SYMPHONY_CODEX_BASE_CONFIG",
+                format!("openai_base_url={}", json!(url)),
+            );
+        }
+        if use_gateway || ephemeral_auth {
             command
                 .env_remove("OPENAI_API_KEY")
                 .env_remove("CODEX_API_KEY");

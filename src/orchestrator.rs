@@ -13,15 +13,16 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{
-    sync::{Notify, watch},
+    sync::{Notify, mpsc, oneshot, watch},
     task::{Id, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     agent::TokenUsage,
-    config::Config,
+    config::{Config, GitHubRepository, RepositoryRoutes},
     ledger::{Ledger, UsageTotals},
     tracker::{Issue, Tracker, TrackerError, contains_state, normalize_name},
     worker::{Monitor, Worker},
@@ -38,6 +39,17 @@ const IDLE_QUEUE_INTERVAL: Duration = Duration::from_secs(60);
 pub struct Snapshot {
     pub state: Value,
     pub issues: HashMap<String, Value>,
+}
+
+pub struct RepositoryUpdate {
+    pub version: String,
+    pub routes: RepositoryRoutes,
+    pub reply: oneshot::Sender<Result<Value, RepositoryUpdateError>>,
+}
+
+pub enum RepositoryUpdateError {
+    Conflict,
+    Storage,
 }
 
 #[derive(Default)]
@@ -113,6 +125,7 @@ struct QueueIssue {
     issue_identifier: String,
     issue_title: String,
     issue_url: Option<String>,
+    repository: Option<GitHubRepository>,
     state: String,
     priority: Option<i64>,
 }
@@ -124,6 +137,7 @@ impl From<&Issue> for QueueIssue {
             issue_identifier: issue.identifier.clone(),
             issue_title: issue.title.clone(),
             issue_url: issue.url.clone(),
+            repository: issue.repository.clone(),
             state: issue.state.clone(),
             priority: issue.priority,
         }
@@ -134,6 +148,7 @@ struct CandidateSnapshot {
     captured_at: DateTime<Utc>,
     captured: Instant,
     issues: Vec<QueueIssue>,
+    repository_blocked: usize,
 }
 
 struct RunMinute {
@@ -193,7 +208,7 @@ impl RunFlow {
 }
 
 enum TrackerJob {
-    Startup(u64, Result<(), TrackerError>),
+    Startup(u64, Result<()>),
     Reconcile(u64, Vec<String>, Result<Vec<Issue>, TrackerError>),
     Candidates(u64, Result<Vec<Issue>, TrackerError>),
     DispatchRefresh(u64, Vec<String>, Result<Vec<Issue>, TrackerError>),
@@ -222,6 +237,7 @@ pub struct Orchestrator {
     monitor_signal: Arc<Notify>,
     snapshots: watch::Sender<Arc<Snapshot>>,
     refresh: Arc<Refresh>,
+    repository_updates: mpsc::Receiver<RepositoryUpdate>,
     next_poll: Instant,
     last_poll_at: Option<DateTime<Utc>>,
     poll_error: Option<String>,
@@ -236,15 +252,20 @@ pub struct Orchestrator {
 
 impl Orchestrator {
     pub fn new(
-        config: Arc<Config>,
+        mut config: Arc<Config>,
         workflow: PathBuf,
         source: String,
         snapshots: watch::Sender<Arc<Snapshot>>,
         refresh: Arc<Refresh>,
+        repository_updates: mpsc::Receiver<RepositoryUpdate>,
     ) -> Result<Self> {
-        let client = Tracker::client()?;
-        let tracker = Tracker::new(client.clone(), config.clone());
         let (ledger, totals) = Ledger::open(&config.workspace.root)?;
+        if let Some(routes) = ledger.load_repository_routes()? {
+            let workspace = &mut Arc::make_mut(&mut config).workspace;
+            workspace.repositories = routes;
+            workspace.dashboard_routes = true;
+        }
+        let tracker = Tracker::new(Tracker::client()?, config.clone());
         Ok(Self {
             config,
             tracker,
@@ -267,6 +288,7 @@ impl Orchestrator {
             monitor_signal: Arc::default(),
             snapshots,
             refresh,
+            repository_updates,
             next_poll: Instant::now(),
             last_poll_at: None,
             poll_error: None,
@@ -297,6 +319,12 @@ impl Orchestrator {
                 Some(done) = self.workers.join_next_with_id() => self.worker_done(done),
                 Some(result) = self.tracker_jobs.join_next() => self.tracker_done(result),
                 Some(result) = self.cleanup_jobs.join_next_with_id() => self.cleanup_done(result),
+                Some(update) = self.repository_updates.recv() => {
+                    if !update.reply.is_closed() {
+                        let result = self.save_repository_routes(&update.version, update.routes);
+                        let _ = update.reply.send(result);
+                    }
+                }
                 _ = reload.tick() => self.reload(),
                 _ = checkpoint.tick() => self.checkpoint(),
                 _ = self.refresh.changed.notified() => {},
@@ -383,12 +411,17 @@ impl Orchestrator {
         let revision = self.revision;
         self.tracker_jobs.spawn(async move {
             let result = async {
-                let issues = tracker
-                    .fetch_issues_by_states(&config.tracker.terminal_states)
-                    .await?;
+                let issues = if config.tracker.project_slug.is_some() {
+                    tracker
+                        .fetch_issues_by_states(&config.tracker.terminal_states)
+                        .await?
+                } else {
+                    let ids = Workspace::routed_issue_ids(&config)?;
+                    tracker.fetch_issues_by_ids(&ids).await?
+                };
                 for issue in issues {
-                    if let Err(error) =
-                        Workspace::remove(&config, &issue.id, &issue.identifier).await
+                    if contains_state(&config.tracker.terminal_states, &issue.state)
+                        && let Err(error) = Workspace::remove(&config, &issue).await
                     {
                         tracing::warn!(issue_id = %issue.id, issue_identifier = %issue.identifier,
                             %error, "Startup workspace cleanup failed");
@@ -435,6 +468,10 @@ impl Orchestrator {
                     self.schedule_poll();
                     return;
                 }
+                if self.config.awaiting_repository_routes() {
+                    self.schedule_poll();
+                    return;
+                }
                 if self.reload_error.is_some()
                     || (!self.has_global_capacity() && self.queue_recent())
                 {
@@ -467,11 +504,22 @@ impl Orchestrator {
                 match result {
                     Ok(mut issues) => {
                         if let Some(queue) = self.candidates.as_mut() {
-                            queue.issues.retain(|row| {
-                                !ids.contains(&row.issue_id)
-                                    || issues.iter().any(|issue| {
-                                        issue.id == row.issue_id && is_runnable(&self.config, issue)
-                                    })
+                            queue.issues.retain_mut(|row| {
+                                if !ids.contains(&row.issue_id) {
+                                    return true;
+                                }
+                                if let Some(issue) =
+                                    issues.iter().find(|issue| issue.id == row.issue_id)
+                                    && tracker_eligible(&self.config, issue)
+                                {
+                                    if issue.repository_blocked {
+                                        queue.repository_blocked += 1;
+                                    } else {
+                                        *row = QueueIssue::from(issue);
+                                        return true;
+                                    }
+                                }
+                                false
                             });
                         }
                         issues.sort_by(dispatch_order);
@@ -505,11 +553,14 @@ impl Orchestrator {
     }
 
     fn refresh_candidates(&mut self, revision: u64, mut issues: Vec<Issue>) {
-        issues.retain(|issue| is_runnable(&self.config, issue) && !self.is_claimed(issue));
+        issues.retain(|issue| tracker_eligible(&self.config, issue) && !self.is_claimed(issue));
+        let eligible = issues.len();
+        issues.retain(|issue| !issue.repository_blocked);
         issues.sort_by(dispatch_order);
         self.candidates = Some(CandidateSnapshot {
             captured_at: Utc::now(),
             captured: Instant::now(),
+            repository_blocked: eligible - issues.len(),
             issues: issues.iter().map(QueueIssue::from).collect(),
         });
         if !self.has_global_capacity() {
@@ -557,14 +608,7 @@ impl Orchestrator {
                 continue;
             };
             if let Some(issue) = found.remove(&id) {
-                let terminal = contains_state(&self.config.tracker.terminal_states, &issue.state);
-                let runnable = is_runnable(&self.config, &issue);
-                entry.issue = issue;
-                if terminal {
-                    stop(entry, Stop::Terminal);
-                } else if !runnable {
-                    stop(entry, Stop::Released);
-                }
+                entry.refresh_issue(&self.config, issue);
             } else {
                 stop(entry, Stop::Released);
             }
@@ -612,6 +656,8 @@ impl Orchestrator {
                 self.release(&issue, "Issue reached a terminal state");
             } else if !is_runnable(&self.config, &issue) {
                 self.release(&issue, "Issue is no longer eligible");
+            } else if issue.repository != retry.issue.repository {
+                self.release(&issue, "Repository routing changed");
             } else if self.has_global_capacity()
                 && self.has_state_capacity(&issue.state)
                 && !self.is_claimed(&issue)
@@ -802,7 +848,7 @@ impl Orchestrator {
         }
         let id = issue.id.clone();
         let task = self.cleanup_jobs.spawn(async move {
-            if let Err(error) = Workspace::remove(&config, &issue.id, &issue.identifier).await {
+            if let Err(error) = Workspace::remove(&config, &issue).await {
                 tracing::warn!(issue_id = %issue.id, issue_identifier = %issue.identifier,
                     %error, "Terminal workspace cleanup failed");
             }
@@ -828,11 +874,8 @@ impl Orchestrator {
         self.roll_budget_day();
         let mut activity = Vec::new();
         for entry in self.running.values_mut() {
-            let mut data = entry
-                .monitor
-                .telemetry
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let telemetry = entry.monitor.telemetry.clone();
+            let mut data = telemetry.lock().unwrap_or_else(|error| error.into_inner());
             if let Some(workspace) = data.workspace.take() {
                 activity.push((entry.issue.clone(), None, Some(workspace.clone())));
                 entry.workspace = Some(workspace);
@@ -841,7 +884,7 @@ impl Orchestrator {
                 && entry.stop.is_none()
                 && issue.updated_at >= entry.issue.updated_at
             {
-                entry.issue = issue;
+                entry.refresh_issue(&self.config, issue);
             }
             if let Some(last) = data.last_activity {
                 entry.last_activity = Some(last);
@@ -1057,18 +1100,28 @@ impl Orchestrator {
         if self.source.as_ref() == Some(&source) {
             return;
         }
-        let next = Config::parse(&self.workflow, &source).and_then(|config| {
+        let next = Config::parse(&self.workflow, &source).and_then(|mut config| {
+            if self.config.workspace.dashboard_routes {
+                config.workspace.repositories = self.config.workspace.repositories.clone();
+                config.workspace.dashboard_routes = true;
+            }
             config.validate_dispatch()?;
             Ok(config)
         });
         self.source = Some(source);
         let next = match next {
-            Ok(config) => Arc::new(config),
+            Ok(config) => config,
             Err(error) => {
                 self.reload_failed(error);
                 return;
             }
         };
+        self.apply_config(next);
+        self.reload_error = None;
+        tracing::info!(revision = self.revision, "Workflow configuration reloaded");
+    }
+
+    fn apply_config(&mut self, next: Config) {
         if next.tracker.kind != self.config.tracker.kind
             || next.tracker.project_slug != self.config.tracker.project_slug
             || next.tracker.endpoint != self.config.tracker.endpoint
@@ -1079,6 +1132,31 @@ impl Orchestrator {
             for (_, retry) in std::mem::take(&mut self.retries) {
                 self.release(&retry.issue, "Tracker scope changed");
             }
+        } else if next.workspace.repositories != self.config.workspace.repositories
+            || next.awaiting_repository_routes() != self.config.awaiting_repository_routes()
+        {
+            let obsolete_route = |issue: &Issue| {
+                next.awaiting_repository_routes()
+                    || (issue.repository.is_none() && !next.workspace.repositories.is_empty())
+                    || next.workspace.repository_for_labels(&issue.labels)
+                        != issue.repository.as_ref()
+            };
+            for entry in self.running.values_mut() {
+                if !matches!(entry.stop, Some(Stop::Terminal)) && obsolete_route(&entry.issue) {
+                    stop(entry, Stop::Released);
+                }
+            }
+            let obsolete_retries = self
+                .retries
+                .iter()
+                .filter(|(_, retry)| obsolete_route(&retry.issue))
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            for id in obsolete_retries {
+                if let Some(retry) = self.retries.remove(&id) {
+                    self.release(&retry.issue, "Repository routing changed");
+                }
+            }
         }
         if next.server.host != self.config.server.host
             || next.server.port != self.config.server.port
@@ -1087,12 +1165,68 @@ impl Orchestrator {
         }
         self.tracker_jobs.abort_all();
         self.revision = self.revision.wrapping_add(1);
+        let next = Arc::new(next);
         self.tracker = self.tracker.reconfigure(next.clone());
         self.config = next;
         self.candidates = None;
-        self.reload_error = None;
         self.next_poll = Instant::now();
-        tracing::info!(revision = self.revision, "Workflow configuration reloaded");
+    }
+
+    fn repository_settings(&self) -> Value {
+        let config = &self.config;
+        let workspace = &config.workspace;
+        let version = json!([
+            workspace.repositories,
+            workspace.dashboard_routes,
+            config.tracker.project_slug,
+            config.tracker.required_labels,
+        ]);
+        json!({
+            "version": format!("{:x}", Sha256::digest(version.to_string())),
+            "source": if workspace.dashboard_routes { "dashboard" } else if workspace.repositories.is_empty() { "default" } else { "workflow" },
+            "awaiting_routes": config.awaiting_repository_routes(),
+            "required_labels": config.tracker.required_labels,
+        })
+    }
+
+    fn save_repository_routes(
+        &mut self,
+        version: &str,
+        routes: RepositoryRoutes,
+    ) -> Result<Value, RepositoryUpdateError> {
+        self.reload();
+        if self.repository_settings()["version"].as_str() != Some(version) {
+            return Err(RepositoryUpdateError::Conflict);
+        }
+        if !self.config.workspace.dashboard_routes || self.config.workspace.repositories != routes {
+            let persisted = self.ledger.save_repository_routes(&routes);
+            // If the rename succeeded and directory sync failed, keep dispatch aligned with the file.
+            if persisted.is_ok()
+                || self
+                    .ledger
+                    .load_repository_routes()
+                    .is_ok_and(|saved| saved.as_ref() == Some(&routes))
+            {
+                let mut next = self.config.as_ref().clone();
+                next.workspace.repositories = routes;
+                next.workspace.dashboard_routes = true;
+                self.apply_config(next);
+                self.publish();
+            }
+            if let Err(error) = persisted {
+                tracing::error!(%error, "Could not persist repository settings");
+                return Err(RepositoryUpdateError::Storage);
+            }
+            tracing::info!(
+                routes = self.config.workspace.repositories.len(),
+                "Saved repository routing from dashboard"
+            );
+        }
+        Ok(json!({
+            "generated_at": Utc::now(),
+            "repository_routes": self.config.workspace.repositories,
+            "repository_settings": self.repository_settings(),
+        }))
     }
 
     fn reload_failed(&mut self, error: anyhow::Error) {
@@ -1123,6 +1257,9 @@ impl Orchestrator {
                 last_error: None,
                 events: VecDeque::new(),
             });
+        if known.issue.repository != issue.repository {
+            known.workspace = None;
+        }
         known.issue = issue.clone();
         known
     }
@@ -1184,6 +1321,7 @@ impl Orchestrator {
             "stale": self.poll_error.is_some() || self.reload_error.is_some()
                 || queue.captured.elapsed() > stale_after,
             "count": eligible.clone().count(),
+            "repository_blocked": queue.repository_blocked,
             "issues": eligible.take(QUEUE_DISPLAY_LIMIT).collect::<Vec<_>>(),
         }))
     }
@@ -1223,7 +1361,10 @@ impl Orchestrator {
             "health": {
                 "status": health, "last_poll_at": self.last_poll_at, "last_error": error,
                 "tracker": self.config.tracker.kind, "poll_interval_ms": self.config.polling.interval_ms,
+                "tracker_scope": if self.config.tracker.project_slug.is_some() { "project" } else { "workspace" },
             },
+            "repository_routes": self.config.workspace.repositories,
+            "repository_settings": self.repository_settings(),
             "limits": {
                 "max_concurrent_agents": self.config.agent.max_concurrent_agents,
                 "max_total_tokens": self.config.agent.max_total_tokens,
@@ -1245,7 +1386,7 @@ impl Orchestrator {
                 .unwrap_or(&record.issue);
             let view = json!({
                 "issue_identifier": issue.identifier, "issue_id": id, "issue_title": issue.title,
-                "issue_url": issue.url, "status": record.status,
+                "issue_url": issue.url, "repository": issue.repository, "status": record.status,
                 "workspace": { "path": record.workspace },
                 "attempts": { "restart_count": record.attempts.saturating_sub(1),
                     "current_retry_attempt": record.retry_attempt },
@@ -1262,10 +1403,24 @@ impl Orchestrator {
 }
 
 impl Running {
+    fn refresh_issue(&mut self, config: &Config, mut issue: Issue) {
+        let terminal = contains_state(&config.tracker.terminal_states, &issue.state);
+        let runnable = is_runnable(config, &issue);
+        let route_changed = issue.repository != self.issue.repository;
+        issue.repository.clone_from(&self.issue.repository);
+        self.issue = issue;
+        if terminal {
+            stop(self, Stop::Terminal);
+        } else if !runnable || route_changed {
+            stop(self, Stop::Released);
+        }
+    }
+
     fn view(&self) -> Value {
         json!({
             "issue_id": self.issue.id, "issue_identifier": self.issue.identifier,
             "issue_title": self.issue.title, "issue_url": self.issue.url, "state": self.issue.state,
+            "repository": self.issue.repository,
             "workspace": { "path": self.workspace }, "session_id": self.session_id,
             "codex_app_server_pid": self.pid, "turn_count": self.turn_count,
             "last_event": self.last_event.as_ref().map(|event| &event.event),
@@ -1281,6 +1436,7 @@ impl Retry {
         json!({
             "issue_id": self.issue.id, "issue_identifier": self.issue.identifier,
             "issue_title": self.issue.title, "issue_url": self.issue.url, "state": self.issue.state,
+            "repository": self.issue.repository,
             "attempt": self.attempt, "due_at": self.due_at, "error": self.error,
         })
     }
@@ -1312,6 +1468,10 @@ fn dispatch_order(left: &Issue, right: &Issue) -> Ordering {
 }
 
 pub fn is_runnable(config: &Config, issue: &Issue) -> bool {
+    !issue.repository_blocked && tracker_eligible(config, issue)
+}
+
+fn tracker_eligible(config: &Config, issue: &Issue) -> bool {
     issue.dispatchable
         && contains_state(&config.tracker.active_states, &issue.state)
         && !contains_state(&config.tracker.terminal_states, &issue.state)

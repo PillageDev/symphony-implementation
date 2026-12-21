@@ -53,12 +53,14 @@ async fn run() -> Result<()> {
     config.validate_dispatch()?;
     let (publisher, subscriber) = watch::channel(Arc::new(Snapshot::default()));
     let refresh = Arc::new(Refresh::default());
+    let (repository_updates, repository_commands) = tokio::sync::mpsc::channel(4);
     let service = Orchestrator::new(
         config.clone(),
         workflow.clone(),
         source,
         publisher,
         refresh.clone(),
+        repository_commands,
     )?;
     let shutdown = CancellationToken::new();
     let signal = shutdown.clone();
@@ -72,7 +74,14 @@ async fn run() -> Result<()> {
     });
 
     let server = if let Some(port) = args.port.or(config.server.port) {
-        let (listener, router) = http::bind(config.server.host, port, subscriber, refresh).await?;
+        let (listener, router) = http::bind(
+            config.server.host,
+            port,
+            subscriber,
+            refresh,
+            repository_updates,
+        )
+        .await?;
         tracing::info!(address = %listener.local_addr()?, "HTTP dashboard listening");
         let signal = shutdown.clone();
         Some(tokio::spawn(async move {

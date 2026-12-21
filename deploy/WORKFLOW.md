@@ -10,11 +10,13 @@ polling:
   interval_ms: 30000
 workspace:
   root: $SYMPHONY_WORKSPACE_ROOT
+  repositories: $SYMPHONY_REPOSITORIES
 hooks:
   timeout_ms: 120000
   after_create: |
     set -eu
-    : "${SYMPHONY_REPOSITORY:?Set SYMPHONY_REPOSITORY or configure a project-specific after_create hook}"
+    if [ "${SYMPHONY_MANAGED_REPOSITORY:-}" = 1 ]; then exit 0; fi
+    : "${SYMPHONY_REPOSITORY:?Set SYMPHONY_REPOSITORY or configure SYMPHONY_REPOSITORIES}"
     git -c protocol.file.allow=never -c protocol.ext.allow=never clone -- "$SYMPHONY_REPOSITORY" .
     printf '%s\n' '/.symphony-tmp/' >> .git/info/exclude
 agent:

@@ -1,6 +1,6 @@
 import {
   Activity, AlertTriangle, AudioLines, ChevronDown, ChevronRight, CircleDot,
-  ExternalLink, Gauge, Hourglass, Layers3, Radio, Terminal,
+  ExternalLink, Gauge, GitBranch, Hourglass, Layers3, Radio, Terminal,
 } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
 import type { ReactNode } from "react"
@@ -53,6 +53,8 @@ export function OperationsSide({ snapshot }: { snapshot: Snapshot | null }) {
   const limit = snapshot?.limits?.max_concurrent_agents
   const running = snapshot?.counts.running
   const available = limit != null && running != null ? Math.max(0, limit - running) : null
+  const routes = Object.entries(snapshot?.repository_routes ?? {})
+  const repositoryCount = new Set(routes.map(([, repository]) => repository)).size
 
   return (
     <Card className="panel operations-panel" role="region" aria-labelledby="operations-title">
@@ -75,6 +77,7 @@ export function OperationsSide({ snapshot }: { snapshot: Snapshot | null }) {
           <dl className="tracker-details">
             <div><dt>Last sync</dt><dd>{time(health?.last_poll_at)}</dd></div>
             <div><dt>Poll interval</dt><dd>{duration(health?.poll_interval_ms == null ? null : health.poll_interval_ms / 1000)}</dd></div>
+            {health?.tracker_scope && <div><dt>Scope</dt><dd>{health.tracker_scope === "workspace" ? "Entire workspace" : "Single project"}</dd></div>}
           </dl>
           {health?.last_error && (
             <Alert className="tracker-notice">
@@ -83,6 +86,28 @@ export function OperationsSide({ snapshot }: { snapshot: Snapshot | null }) {
             </Alert>
           )}
         </div>
+        {routes.length > 0 && <>
+          <Separator />
+          <Collapsible className="operations-section">
+            <CollapsibleTrigger asChild>
+              <Button type="button" variant="ghost" className="group w-full justify-start px-0">
+                <GitBranch aria-hidden="true" />
+                {number(repositoryCount)} {repositoryCount === 1 ? "repository" : "repositories"}
+                <ChevronDown className="ml-auto group-data-[state=open]:rotate-180" aria-hidden="true" />
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent>
+              <dl className="mt-2 grid gap-2 break-all text-xs">
+                {routes.map(([label, repository]) => (
+                  <div key={label}>
+                    <dt className="text-muted-foreground">{label}</dt>
+                    <dd className="font-medium">{repository}</dd>
+                  </div>
+                ))}
+              </dl>
+            </CollapsibleContent>
+          </Collapsible>
+        </>}
       </CardContent>
     </Card>
   )
@@ -102,10 +127,11 @@ export function Empty({ icon: Icon, title, detail }: { icon: LucideIcon; title: 
 
 type SelectIssue = (identifier: string, source: HTMLElement, title?: string, url?: string | null) => void
 
-function IssueButton({ identifier, title, url, onSelect }: {
+function IssueButton({ identifier, title, url, repository, onSelect }: {
   identifier: string
   title?: string
   url?: string | null
+  repository?: string | null
   onSelect: SelectIssue
 }) {
   return (
@@ -113,7 +139,11 @@ function IssueButton({ identifier, title, url, onSelect }: {
       type="button" variant="ghost" className="issue-button" aria-haspopup="dialog"
       onClick={(event) => onSelect(identifier, event.currentTarget, title, url)}
     >
-      <span className="issue-button-content"><strong>{identifier}</strong>{title && <span>{title}</span>}</span>
+      <span className="issue-button-content">
+        <strong>{identifier}</strong>
+        {title && <span>{title}</span>}
+        {repository && <small className="block text-xs text-muted-foreground">{repository}</small>}
+      </span>
       <ChevronRight size={15} aria-hidden="true" />
     </Button>
   )
@@ -143,7 +173,7 @@ export function IssueSessions({ snapshot, loading, now, onSelect }: {
               <TableBody>
                 {snapshot.running.map((issue) => (
                   <TableRow key={issue.issue_id}>
-                    <TableCell><IssueButton identifier={issue.issue_identifier} title={issue.issue_title} url={issue.issue_url} onSelect={onSelect} /></TableCell>
+                    <TableCell><IssueButton identifier={issue.issue_identifier} title={issue.issue_title} url={issue.issue_url} repository={issue.repository} onSelect={onSelect} /></TableCell>
                     <TableCell><span className="session-state">{issue.state}</span></TableCell>
                     <TableCell>{age(issue.started_at, now)}</TableCell>
                     <TableCell title={number(issue.tokens.total_tokens)}>{number(issue.tokens.total_tokens, true)}</TableCell>
@@ -160,7 +190,7 @@ export function IssueSessions({ snapshot, loading, now, onSelect }: {
               <TableBody>
                 {snapshot.retrying.map((issue) => (
                   <TableRow key={issue.issue_id}>
-                    <TableCell><IssueButton identifier={issue.issue_identifier} title={issue.issue_title} url={issue.issue_url} onSelect={onSelect} /></TableCell>
+                    <TableCell><IssueButton identifier={issue.issue_identifier} title={issue.issue_title} url={issue.issue_url} repository={issue.repository} onSelect={onSelect} /></TableCell>
                     <TableCell>{retryDelay(issue.due_at, now)}</TableCell>
                     <TableCell>{number(issue.attempt)}</TableCell>
                     <TableCell><span className="reason">{issue.error || "Continuation"}</span></TableCell>

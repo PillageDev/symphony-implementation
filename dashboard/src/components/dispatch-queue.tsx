@@ -1,7 +1,8 @@
-import { ArrowUpRight, ListOrdered, Radio } from "lucide-react"
+import { ArrowUpRight, GitBranch, ListOrdered, Radio } from "lucide-react"
 
 import { safeLink, type DispatchQueueSnapshot, type Snapshot } from "@/api"
 import { number, time } from "@/format"
+import { Alert, AlertDescription } from "./ui/alert"
 import { Badge } from "./ui/badge"
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "./ui/empty"
 import { Card, CardHeader } from "./ui/card"
@@ -53,6 +54,7 @@ export function DispatchQueue({ snapshot, loading, reachable }: {
 }) {
   const queue = snapshot?.dispatch_queue
   const stale = queueIsStale(queue, reachable)
+  const waitingForRepository = queue?.repository_blocked ?? 0
   return (
     <Card className="panel dispatch-board" role="region" aria-labelledby="dispatch-title">
       <CardHeader className="panel-heading dispatch-board-header">
@@ -65,6 +67,14 @@ export function DispatchQueue({ snapshot, loading, reachable }: {
           {stale ? "Last known" : <time dateTime={queue.captured_at}>As of {time(queue.captured_at)}</time>}
         </Badge>}
       </CardHeader>
+      {waitingForRepository > 0 && (
+        <Alert className="mx-4 mb-3 w-auto">
+          <GitBranch aria-hidden="true" />
+          <AlertDescription>
+            {number(waitingForRepository)} {waitingForRepository === 1 ? "issue needs" : "issues need"} labels that resolve to one configured repository.
+          </AlertDescription>
+        </Alert>
+      )}
       <Table aria-label="Dispatch candidates" className="queue-table">
         <colgroup>
           <col className="queue-rank-column" />
@@ -92,6 +102,7 @@ export function DispatchQueue({ snapshot, loading, reachable }: {
                     {issue.issue_identifier}<ArrowUpRight size={13} aria-hidden="true" />
                   </a> : <span className="queue-issue-id">{issue.issue_identifier}</span>}
                   {issue.issue_title && <div>{issue.issue_title}</div>}
+                  {issue.repository && <small className="block text-xs text-muted-foreground">{issue.repository}</small>}
                 </TableCell>
                 <TableCell className="queue-priority">{priority ? (
                   <Badge variant="outline" data-priority={priority.toLowerCase()}>{priority}</Badge>
