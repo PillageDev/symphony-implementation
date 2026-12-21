@@ -46,7 +46,7 @@ export function QueueSummary({ snapshot, reachable, now }: {
           {nextRetry && !paused && <span className="next-retry">{retryDelay(nextRetry.due_at, now).replace(/^In /, "next in ")}</span>}
         </dd>
         <dd className="metric-caption">{paused ? "Dispatch paused" : nextRetry
-          ? nextRetry.error ? "Auto-resuming on backoff" : "Waiting to continue"
+          ? nextRetry.expedited ? "Queued to retry" : nextRetry.error ? "Auto-resuming on backoff" : "Waiting to continue"
           : retrying === 0 ? "No retries scheduled" : "Awaiting scheduler data"}</dd>
       </div>
     </dl>

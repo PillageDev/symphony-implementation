@@ -99,7 +99,7 @@ export function AgentSessions({ snapshot, loading, now, onSelect, heading }: {
             const failure = issue.error ? failed.find((log) => log.issue_identifier === issue.issue_identifier) : undefined
             return <TableRow key={issue.issue_id}>
               <TableCell><SessionIssue issue={issue} onSelect={onSelect} /></TableCell>
-              <TableCell className="mono tone-amber">{retryDelay(issue.due_at, now)}</TableCell>
+              <TableCell className="mono tone-amber">{issue.expedited ? "Queued" : retryDelay(issue.due_at, now)}</TableCell>
               <TableCell className="mono">{number(issue.attempt)}</TableCell>
               <TableCell className="reason">{issue.error || "Continuation"}</TableCell>
               <TableCell className="text-right">{failure && <Button type="button" variant="secondary" size="sm" aria-haspopup="dialog"
