@@ -1,7 +1,7 @@
 use crate::{
     config::{Config, GitHubRepository, Hooks},
     process::{ProcessGroup, shell, sync_directory},
-    session_log::{Diagnostics, Hook, Source},
+    session_log::{Diagnostics, Hook, Source, WorkspaceProblem, WorkspaceStep},
     tracker::Issue,
 };
 use anyhow::{Context, Result, ensure};
@@ -75,6 +75,12 @@ impl WorkspaceSettings {
             diagnostics: None,
         }
     }
+
+    fn step(&self, step: WorkspaceStep) {
+        if let Some(log) = &self.diagnostics {
+            log.workspace_step(step);
+        }
+    }
 }
 
 pub struct Workspace {
@@ -93,7 +99,8 @@ impl Workspace {
         issue: &WorkspaceIssue,
         cancel: &CancellationToken,
     ) -> Result<Self> {
-        ensure!(!cancel.is_cancelled(), "workspace_cancelled");
+        config.step(WorkspaceStep::Root);
+        ensure!(!cancel.is_cancelled(), WorkspaceProblem::Cancelled);
         let base = open_root(&config.root, true)?.context("workspace root was not created")?;
         let issue_key = workspace_key(&issue.identifier);
         let lease_key = if issue.repository.is_some() {
@@ -101,7 +108,9 @@ impl Workspace {
         } else {
             issue_key.clone()
         };
+        config.step(WorkspaceStep::Lease);
         let lease = Arc::new(workspace_lease(&base, &lease_key)?);
+        config.step(WorkspaceStep::RepositoryDirectory);
         let (root, key) = match &issue.repository {
             Some(repository) => (
                 routed_root(&base, &issue.id, true)?.context("repository area was not created")?,
@@ -110,13 +119,15 @@ impl Workspace {
             None => (base, issue_key),
         };
         let path = root.join(&key);
+        config.step(WorkspaceStep::GitStorage);
         let git_dir = git_dir(&root, &key, config.worktrees, true)?;
+        config.step(WorkspaceStep::Recovery);
         let marker = pending_marker(&root, &key)?;
         let incomplete = match fs::symlink_metadata(&marker) {
             Ok(metadata) => {
                 ensure!(
                     metadata.is_file() && metadata.uid() == effective_user(),
-                    "unsafe workspace initialization marker"
+                    WorkspaceProblem::UnsafeMarker
                 );
                 if path.exists() {
                     safe_directory(&path).context("cannot recover unsafe workspace directory")?;
@@ -147,8 +158,10 @@ impl Workspace {
                 sync_parent(&marker)?;
             }
             if let Some(git_dir) = &git_dir {
+                config.step(WorkspaceStep::GitStorage);
                 delete_owned_directory(git_dir)?;
             }
+            config.step(WorkspaceStep::CreateDirectory);
             DirBuilder::new()
                 .mode(0o700)
                 .create(&path)
@@ -164,6 +177,7 @@ impl Workspace {
             git_dir,
             _lease: lease,
         };
+        config.step(WorkspaceStep::ValidateCheckout);
         workspace.validated_path()?;
         if created {
             let result = async {
@@ -183,6 +197,7 @@ impl Workspace {
                         cancel,
                     )
                     .await?;
+                config.step(WorkspaceStep::ValidateCheckout);
                 workspace.validated_path()?;
                 workspace.worktree_git_dir()?;
                 Ok(())
@@ -199,9 +214,11 @@ impl Workspace {
                 }
                 return Err(error);
             }
+            config.step(WorkspaceStep::FinalizeCheckout);
             fs::remove_file(&marker).context("cannot finalize workspace initialization")?;
             sync_parent(&marker)?;
         }
+        config.step(WorkspaceStep::ValidateCheckout);
         workspace.worktree_git_dir()?;
         Ok(workspace)
     }
@@ -215,7 +232,7 @@ impl Workspace {
         safe_directory(path).context("unsafe worktree Git directory")?;
         ensure!(
             fs::canonicalize(path)? == path,
-            "worktree Git directory escaped its expected path"
+            WorkspaceProblem::PathEscaped
         );
         Ok(Some(path))
     }
@@ -438,7 +455,7 @@ impl Workspace {
         cancel: &CancellationToken,
         hook: Option<Hook>,
     ) -> Result<()> {
-        ensure!(!cancel.is_cancelled(), "workspace hook cancelled");
+        ensure!(!cancel.is_cancelled(), WorkspaceProblem::Cancelled);
         let path = self.validated_path()?;
         let mut command = shell(&path, script, &config.secret_env);
         command
@@ -476,7 +493,7 @@ impl Workspace {
         let deadline = Duration::from_millis(config.hooks.timeout_ms);
         let result = tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(anyhow::anyhow!("workspace hook cancelled")),
+            _ = cancel.cancelled() => Err(WorkspaceProblem::Cancelled.into()),
             result = tokio::time::timeout(deadline, process.wait()) => {
                 result.context("workspace hook timed out")
                     .and_then(|status| status.context("cannot wait for hook shell"))
@@ -603,19 +620,16 @@ fn open_root(path: &Path, create: bool) -> Result<Option<PathBuf>> {
         Err(error) => return Err(error).context("unsafe workspace root"),
     }
     let root = fs::canonicalize(path).context("cannot resolve workspace root")?;
-    ensure!(
-        root.parent().is_some(),
-        "workspace root cannot be the filesystem root"
-    );
+    ensure!(root.parent().is_some(), WorkspaceProblem::InvalidRoot);
     Ok(Some(root))
 }
 
 fn safe_directory(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
-    ensure!(metadata.is_dir(), "expected a directory without symlinks");
+    ensure!(metadata.is_dir(), WorkspaceProblem::InvalidDirectory);
     ensure!(
         metadata.uid() == effective_user() && metadata.mode() & 0o022 == 0,
-        "directory must be owned by the service user and protected from other writers"
+        WorkspaceProblem::UnsafeOwnership
     );
     Ok(())
 }
@@ -643,7 +657,7 @@ fn workspace_lease(root: &Path, key: &str) -> Result<File> {
             && metadata.uid() == effective_user()
             && metadata.mode() & 0o077 == 0
             && metadata.nlink() == 1,
-        "unsafe workspace lock file"
+        WorkspaceProblem::UnsafeLock
     );
     // Keep the open file description alive for as long as the workspace is being used.
     let status = unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };

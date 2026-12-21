@@ -8,6 +8,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::ChildStderr,
@@ -15,6 +16,9 @@ use tokio::{
 };
 
 use crate::tracker::TrackerError;
+
+mod workspace_failure;
+pub use workspace_failure::{WorkspaceFailure, WorkspaceProblem, WorkspaceStep};
 
 pub const MAX_FAILURES: usize = 128;
 const MAX_ENTRIES: usize = 40;
@@ -203,6 +207,8 @@ fn classify(text: &str) -> Option<Hint> {
                 "invalid api key",
                 "authentication failed",
                 "could not read username",
+                "could not read password",
+                "invalid username or token",
             ])
         {
             Hint::Authentication
@@ -303,6 +309,13 @@ fn classify(text: &str) -> Option<Hint> {
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Note {
+    WorkspaceStep {
+        step: WorkspaceStep,
+    },
+    WorkspaceFailure {
+        failure: WorkspaceFailure,
+    },
+    LegacyWorkspaceFailure,
     Phase {
         phase: Phase,
     },
@@ -361,6 +374,13 @@ impl Note {
     fn message(self) -> String {
         match self {
             Self::Phase { phase } => phase.label().into(),
+            Self::WorkspaceStep { step } => step.label().into(),
+            Self::WorkspaceFailure { failure } => {
+                format!("{}: {}", failure.step.label(), failure.reason())
+            }
+            Self::LegacyWorkspaceFailure => {
+                "The SSH worker returned no structured filesystem error".into()
+            }
             Self::Hook { hook } => format!("Running {}", hook.label()),
             Self::Turn { number } => format!("Started turn {number}"),
             Self::Hint { source, hint } => format!("{}: {}", source.label(), hint.message()),
@@ -425,39 +445,55 @@ pub struct FailureLog {
 #[derive(Default)]
 struct Trace {
     phase: Option<Phase>,
+    workspace_step: Option<WorkspaceStep>,
+    hook: Option<Hook>,
     entries: VecDeque<(DateTime<Utc>, Note)>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Diagnostics {
+    state: Arc<Mutex<Trace>>,
     // Remote workers forward only typed events over SSH stderr. The protocol stays on stdout.
-    state: Option<Arc<Mutex<Trace>>>,
-}
-
-impl Default for Diagnostics {
-    fn default() -> Self {
-        Self {
-            state: Some(Arc::default()),
-        }
-    }
+    forward: bool,
 }
 
 impl Diagnostics {
     pub fn remote() -> Self {
-        Self { state: None }
+        Self {
+            forward: true,
+            ..Self::default()
+        }
     }
 
     fn record(&self, note: Note) {
-        if let Some(state) = &self.state {
-            let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
-            if let Note::Phase { phase } = note {
-                state.phase = Some(phase);
+        {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            match note {
+                Note::Phase { phase } => {
+                    state.phase = Some(phase);
+                    state.workspace_step = None;
+                    state.hook = None;
+                }
+                Note::WorkspaceStep { step } => {
+                    state.workspace_step = Some(step);
+                    state.hook = None;
+                }
+                Note::Hook { hook } => {
+                    if let Some(step) = hook.workspace_step() {
+                        state.workspace_step = Some(step);
+                        state.hook = Some(hook);
+                    }
+                }
+                _ => {}
             }
             state.entries.push_back((Utc::now(), note));
             if state.entries.len() > MAX_ENTRIES {
                 state.entries.pop_front();
             }
-        } else if let Ok(encoded) = serde_json::to_string(&note) {
+        }
+        if self.forward
+            && let Ok(encoded) = serde_json::to_string(&note)
+        {
             use std::io::Write;
             // Do not panic or terminate the remote session if SSH has disconnected.
             let _ = writeln!(std::io::stderr().lock(), "{REMOTE_PREFIX}{encoded}");
@@ -469,18 +505,84 @@ impl Diagnostics {
     }
 
     pub fn remote_phase_hint(&self, phase: Phase) {
-        if let Some(state) = &self.state {
-            let needs_phase = matches!(
-                state
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .phase,
-                None | Some(Phase::Remote)
-            );
-            if needs_phase {
-                self.phase(phase);
+        let needs_phase = {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            matches!(state.phase, None | Some(Phase::Remote)) && state.workspace_step.is_none()
+        };
+        if needs_phase {
+            self.phase(phase);
+        }
+    }
+
+    pub fn workspace_step(&self, step: WorkspaceStep) {
+        self.record(Note::WorkspaceStep { step });
+    }
+
+    fn known_workspace_failure(
+        state: &Trace,
+        problem: WorkspaceProblem,
+    ) -> Option<WorkspaceFailure> {
+        let step = state.workspace_step?;
+        let hook = state.hook;
+        let mut failure = WorkspaceFailure {
+            step,
+            problem,
+            hook,
+            hint: None,
+            exit_code: None,
+            signal: None,
+        };
+        if let Some(hook) = hook {
+            for (_, note) in state.entries.iter().rev() {
+                match note {
+                    Note::Hint {
+                        source: Source::Hook(current),
+                        hint,
+                    } if hook.label() == current.label()
+                        && *hint != Hint::Unclassified
+                        && failure.hint.is_none() =>
+                    {
+                        failure.hint = Some(*hint);
+                    }
+                    Note::Exit {
+                        source: Source::Hook(current),
+                        code,
+                        signal,
+                    } if hook.label() == current.label()
+                        && failure.exit_code.is_none()
+                        && failure.signal.is_none() =>
+                    {
+                        failure.exit_code = *code;
+                        failure.signal = *signal;
+                    }
+                    Note::Hook { hook: current } if current.workspace_step().is_some() => break,
+                    Note::Phase { .. } | Note::WorkspaceStep { .. } => break,
+                    _ => {}
+                }
             }
         }
+        Some(failure)
+    }
+
+    pub fn workspace_failure(&self, error: &anyhow::Error) -> WorkspaceFailure {
+        let problem = WorkspaceProblem::from_error(error);
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        Self::known_workspace_failure(&state, problem).unwrap_or(WorkspaceFailure {
+            step: WorkspaceStep::ValidateCheckout,
+            problem,
+            hook: None,
+            hint: None,
+            exit_code: None,
+            signal: None,
+        })
+    }
+
+    pub fn record_workspace_failure(&self, failure: WorkspaceFailure) {
+        self.record(Note::WorkspaceFailure { failure });
+    }
+
+    pub fn legacy_workspace_failure(&self) {
+        self.record(Note::LegacyWorkspaceFailure);
     }
 
     pub fn hook(&self, hook: Hook) {
@@ -544,15 +646,27 @@ impl Diagnostics {
         error: Option<&anyhow::Error>,
         forced: Option<&str>,
     ) -> (String, String, Vec<Entry>) {
-        let Some(state) = &self.state else {
-            return (
-                "Run the remote worker".into(),
-                forced.unwrap_or("Remote worker failed").into(),
-                Vec::new(),
-            );
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let relevant = || {
+            state
+                .entries
+                .iter()
+                .rev()
+                .take_while(|(_, note)| !matches!(note, Note::Phase { .. }))
         };
-        let state = state.lock().unwrap_or_else(|error| error.into_inner());
-        let stage = state.phase.map(Phase::label).unwrap_or("Run the worker");
+        let workspace = relevant().find_map(|(_, note)| match note {
+            Note::WorkspaceFailure { failure } => Some(*failure),
+            _ => None,
+        });
+        let legacy = relevant().any(|(_, note)| matches!(note, Note::LegacyWorkspaceFailure));
+        let legacy_details = legacy
+            .then(|| Self::known_workspace_failure(&state, WorkspaceProblem::Unspecified))
+            .flatten();
+        let workspace = workspace.or(legacy_details);
+        let stage = workspace
+            .map(|failure| failure.step.label())
+            .or_else(|| state.phase.map(Phase::label))
+            .unwrap_or("Run the worker");
         let categorized = error.and_then(|error| {
             error
                 .downcast_ref::<TrackerError>()
@@ -590,6 +704,7 @@ impl Diagnostics {
         };
         let reason = forced
             .map(str::to_owned)
+            .or_else(|| workspace.map(WorkspaceFailure::reason))
             .or(categorized)
             .or_else(|| evidence(true))
             .or_else(|| evidence(false))
@@ -598,7 +713,13 @@ impl Diagnostics {
                     .and_then(|error| classify(&format!("{error:#}")))
                     .map(|hint| hint.message().to_owned())
             })
-            .unwrap_or_else(|| format!("Failed during: {stage}"));
+            .unwrap_or_else(|| {
+                if legacy {
+                    "The SSH worker rejected workspace setup without reporting the cause. Update its Symphony binary to get the exact failing step.".into()
+                } else {
+                    format!("Failed during: {stage}")
+                }
+            });
         let entries = state
             .entries
             .iter()
@@ -655,6 +776,9 @@ impl Diagnostics {
             self.record(note);
             return;
         }
+        if matches!(source, Source::Ssh) && self.legacy_hook_event(&text) {
+            return;
+        }
         if text.trim().is_empty() {
             return;
         }
@@ -663,6 +787,41 @@ impl Diagnostics {
             self.record(Note::Hint { source, hint });
             *last = Some(hint);
         }
+    }
+    fn legacy_hook_event(&self, line: &str) -> bool {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        let fields = &value["fields"];
+        let Some(hook) = fields["hook"].as_str().and_then(Hook::from_name) else {
+            return false;
+        };
+        match fields["message"].as_str() {
+            Some("Running workspace hook") => self.hook(hook),
+            Some("Workspace hook failed") => {
+                let Some(error) = fields["error"].as_str() else {
+                    return true;
+                };
+                if let Some(code) = error
+                    .strip_prefix("workspace hook exited with exit status: ")
+                    .and_then(|value| value.parse::<u8>().ok())
+                {
+                    self.record(Note::Exit {
+                        source: Source::Hook(hook),
+                        code: Some(i32::from(code)),
+                        signal: None,
+                    });
+                }
+                if let Some(hint) = classify(error) {
+                    self.record(Note::Hint {
+                        source: Source::Hook(hook),
+                        hint,
+                    });
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 }
 
@@ -718,5 +877,45 @@ mod tests {
                 .unwrap()
                 .contains("private-data")
         );
+    }
+    #[test]
+    fn legacy_worker_hook_exit_is_recovered_without_copying_raw_output() {
+        let log = Diagnostics::default();
+        log.phase(Phase::Remote);
+        let mut last = None;
+        log.stderr_line(Source::Ssh, br#"{"fields":{"message":"Running workspace hook","hook":"repository_worktree","issue_id":"private-data"}}"#, &mut last);
+        log.stderr_line(Source::Ssh, br#"{"fields":{"message":"Workspace hook failed","hook":"repository_worktree","error":"workspace hook exited with exit status: 128","issue_id":"private-data"}}"#, &mut last);
+        log.remote_phase_hint(Phase::Workspace);
+        log.legacy_workspace_failure();
+        let (phase, reason, entries) =
+            log.report(Some(&anyhow::anyhow!("remote setup failed")), None);
+        assert_eq!(phase, "Clone the bare repository and create its worktree");
+        assert_eq!(reason, "Git worktree setup exited with code 128");
+        assert!(
+            !serde_json::to_string(&entries)
+                .unwrap()
+                .contains("private-data")
+        );
+    }
+
+    #[test]
+    fn filesystem_error_retains_the_exact_workspace_checkpoint() {
+        let log = Diagnostics::default();
+        log.phase(Phase::Workspace);
+        log.workspace_step(WorkspaceStep::Lease);
+        let error = anyhow::Error::new(std::io::Error::from_raw_os_error(libc::EWOULDBLOCK));
+        log.record_workspace_failure(log.workspace_failure(&error));
+        let (stage, reason, _) = log.report(Some(&error), None);
+        assert_eq!(stage, "Acquire the workspace lock");
+        assert_eq!(reason, "Another worker holds the workspace lock");
+    }
+
+    #[test]
+    fn older_worker_without_details_gets_actionable_fallback() {
+        let log = Diagnostics::default();
+        log.phase(Phase::Workspace);
+        log.legacy_workspace_failure();
+        let (_, reason, _) = log.report(None, None);
+        assert!(reason.contains("Update its Symphony binary"));
     }
 }

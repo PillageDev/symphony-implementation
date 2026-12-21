@@ -96,16 +96,26 @@ impl Worker {
         self.monitor.diagnostics.phase(Phase::Workspace);
         let mut settings = WorkspaceSettings::local(&self.config);
         settings.diagnostics = Some(self.monitor.diagnostics.clone());
-        let workspace = Workspace::prepare(&settings, &target, &self.cancel).await?;
+        let workspace = Workspace::prepare(&settings, &target, &self.cancel)
+            .await
+            .inspect_err(|error| self.record_workspace_failure(error))?;
         self.monitor
             .update(|data| data.workspace = Some(workspace.path.clone()));
         self.monitor.diagnostics.phase(Phase::BeforeRun);
         let result = match workspace.before_run(&settings, &self.cancel).await {
             Ok(()) => self.run_session(&workspace, &title, &prompt).await,
-            Err(error) => Err(error),
+            Err(error) => {
+                self.record_workspace_failure(&error);
+                Err(error)
+            }
         };
         workspace.after_run(&settings).await;
         result
+    }
+
+    fn record_workspace_failure(&self, error: &anyhow::Error) {
+        let log = &self.monitor.diagnostics;
+        log.record_workspace_failure(log.workspace_failure(error));
     }
 
     async fn run_session(
