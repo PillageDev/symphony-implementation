@@ -82,7 +82,7 @@ const viewTitles = {
   "#sessions": "Agent sessions",
   "#usage": "Usage & limits",
   "#repositories": "Repositories",
-  "#chat": "Operator chat",
+  "#chat": "Threads",
 }
 
 function currentView() {
@@ -105,6 +105,7 @@ function PageHeading({ title, subtitle, children }: { title: string; subtitle?: 
 
 export function App() {
   const [revision, setRevision] = useState(0)
+  const [threadCount, setThreadCount] = useState(0)
   const [selection, setSelection] = useState<IssueSelection | null>(null)
   const issueTrigger = useRef<HTMLElement | null>(null)
   const main = useRef<HTMLElement | null>(null)
@@ -223,12 +224,11 @@ export function App() {
         event.preventDefault()
         main.current?.focus()
       }}>Skip to content</a>
-      <WorkspaceSidebar hash={hash} running={snapshot?.counts.running}
+      <WorkspaceSidebar hash={hash} running={snapshot?.counts.running} threads={threadCount}
         routes={snapshot?.repository_routes && Object.keys(snapshot.repository_routes).length}
         canSignOut={Boolean(snapshot?.auth_required)} pending={pending} onSignOut={signOut} />
-      <SidebarInset ref={main} className={showDispatch ? "dashboard dispatch-page" : "dashboard"} id="dashboard-content" tabIndex={-1}>
-        {(showDispatch || showChat) && <PageHeading title={viewTitles[hash]}
-          subtitle={showChat ? "Ask about project progress, agent activity, or Linear issues." : undefined}>
+      <SidebarInset ref={main} className={showDispatch ? "dashboard dispatch-page" : showChat ? "dashboard chat-dashboard" : "dashboard"} id="dashboard-content" tabIndex={-1}>
+        {showDispatch && <PageHeading title={viewTitles[hash]}>
           {showDispatch && <div className="refresh-controls">
             <Button type="button" variant="secondary" disabled={!connected || pending}
               onClick={() => void dispatchAction(paused ? "resume" : "pause")}>
@@ -251,7 +251,8 @@ export function App() {
             onUnauthorized={() => { setLocked(true); setSelection(null) }} />
         </section>
         <section hidden={!showChat} aria-label="Operator chat">
-          <OperatorChat available={snapshot?.chat_available === true} connected={connected}
+          <OperatorChat available={snapshot?.chat_available === true} connected={connected} snapshot={snapshot} now={now}
+            onThreadCount={setThreadCount} onIssue={selectIssue}
             onUnauthorized={() => { setLocked(true); setSelection(null) }} />
         </section>
         {showDispatch && <div className="dispatch-stack">

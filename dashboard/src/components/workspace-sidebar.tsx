@@ -13,13 +13,14 @@ const navigation = [
   { href: "#sessions", label: "Agent sessions", icon: SquareTerminal },
   { href: "#usage", label: "Usage & limits", icon: ChartNoAxesCombined },
   { href: "#repositories", label: "Repositories", icon: Workflow },
-  { href: "#chat", label: "Operator chat", icon: MessagesSquare },
+  { href: "#chat", label: "Threads", icon: MessagesSquare },
 ]
 
-export function WorkspaceSidebar({ hash, running, routes, canSignOut, pending, onSignOut }: {
+export function WorkspaceSidebar({ hash, running, routes, threads, canSignOut, pending, onSignOut }: {
   hash: string
   running?: number
   routes?: number
+  threads: number
   canSignOut: boolean
   pending: boolean
   onSignOut: () => void
@@ -52,6 +53,7 @@ export function WorkspaceSidebar({ hash, running, routes, canSignOut, pending, o
                       <span>{label}</span>
                       {href === "#sessions" && running != null && <small className="nav-count mono">{number(running)}</small>}
                       {href === "#repositories" && routes != null && <small className="nav-count mono">{number(routes)}</small>}
+                      {href === "#chat" && threads > 0 && <small className="nav-count mono">{number(threads)}</small>}
                     </a>
                   </SidebarMenuButton>
                 </SidebarMenuItem>
