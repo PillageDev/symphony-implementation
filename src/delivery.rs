@@ -17,8 +17,10 @@ use crate::{
     workspace::{Workspace, WorkspaceIssue, WorkspaceSettings, workspace_key},
 };
 
+mod commit;
+
 pub const READY_LINE: &str = "SYMPHONY_READY_TO_SHIP";
-pub const DELIVERY_PROMPT: &str = r#"When the requested work is complete, run the required checks and commit the changes in this workspace. Leave the checkout clean. End your final answer with SYMPHONY_READY_TO_SHIP on its own line after your handoff summary. Use that line only when the task is complete, the required checks passed, and the committed result is ready to ship. Symphony will open the pull request, wait for CI, merge it, and update Linear. If any work or required checks remain incomplete, omit the line."#;
+pub const DELIVERY_PROMPT: &str = r#"Finish the file changes and run the required checks. Leave only the files intended for this issue in the checkout. Symphony handles staging and committing, so skip git add and git commit. End your final answer with SYMPHONY_READY_TO_SHIP on its own line after your handoff summary when the changes and checks are ready. Symphony will commit the changes, open the pull request, wait for CI, merge it, and update Linear. If the changes or required checks are incomplete, omit the line."#;
 
 pub fn repository(config: &Config, issue: &Issue) -> Option<GitHubRepository> {
     issue.repository.clone().or_else(|| {
@@ -38,7 +40,9 @@ pub fn repository(config: &Config, issue: &Issue) -> Option<GitHubRepository> {
 pub enum Delivery {
     Merged { number: u64 },
     WorkspaceUnavailable,
-    UncommittedChanges,
+    StageFailed,
+    StagedCheckFailed,
+    CommitFailed,
     PushFailed,
     GitHubUnavailable,
     PullRequestUnavailable,
@@ -53,7 +57,13 @@ impl Delivery {
         match self {
             Self::Merged { .. } => "Pull request merged",
             Self::WorkspaceUnavailable => "Could not verify the prepared checkout",
-            Self::UncommittedChanges => "Commit the remaining workspace changes before delivery",
+            Self::StageFailed => "Could not stage the intended changes from the issue checkout.",
+            Self::StagedCheckFailed => {
+                "The worker rejected a nested Git repository or the staged diff failed its whitespace check."
+            }
+            Self::CommitFailed => {
+                "Could not write the handoff commit or update the checkout’s Git index."
+            }
             Self::PushFailed => {
                 "Could not push the delivery branch. Check GitHub credentials and branch access."
             }
@@ -99,31 +109,13 @@ async fn deliver_inner(
     let cwd = workspace
         .validated_path()
         .map_err(|_| Delivery::WorkspaceUnavailable)?;
-    let run = |program, args: Vec<String>| output(settings, &cwd, program, args);
-    let status = run(
-        "git",
-        args(&[
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-        ]),
-    )
-    .await
-    .ok_or(Delivery::WorkspaceUnavailable)?;
-    if !status.is_empty() {
-        return Err(Delivery::UncommittedChanges);
-    }
-    let head = run("git", args(&["rev-parse", "--verify", "HEAD"]))
-        .await
-        .ok_or(Delivery::WorkspaceUnavailable)?;
-    let head = head.trim();
-    if head.len() != 40 || !head.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(Delivery::WorkspaceUnavailable);
-    }
+    let storage = workspace
+        .worktree_git_dir()
+        .map_err(|_| Delivery::WorkspaceUnavailable)?
+        .map(Path::to_owned)
+        .unwrap_or_else(|| cwd.join(".git"));
+    let head = commit::prepare(&cwd, &storage, issue, title).await?;
+    let head = head.as_str();
     let branch = format!("symphony/{}", workspace_key(&issue.id));
     let repo = repository.name();
     let gh = |args| output(settings, Path::new("/"), "gh", args);
@@ -143,11 +135,6 @@ async fn deliver_inner(
     let mut pull = find_pull(list().await.ok_or(Delivery::GitHubUnavailable)?)?;
     if pull.is_none() {
         let push_ref = format!("{head}:refs/heads/{branch}");
-        let storage = workspace
-            .worktree_git_dir()
-            .map_err(|_| Delivery::WorkspaceUnavailable)?
-            .map(Path::to_owned)
-            .unwrap_or_else(|| cwd.join(".git"));
         let scratch = PushDirectory::create(settings, &storage.join("objects")).await?;
         output(
             settings,
@@ -375,7 +362,15 @@ async fn output(
             command.env(name, value);
         }
     }
-    let mut child = ProcessGroup::spawn(&mut command).ok()?;
+    run_command(&mut command).await
+}
+
+async fn run_command(command: &mut Command) -> Option<String> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = ProcessGroup::spawn(command).ok()?;
     timeout(Duration::from_secs(20), async {
         const LIMIT: u64 = 256 * 1024;
         let mut bytes = Vec::new();

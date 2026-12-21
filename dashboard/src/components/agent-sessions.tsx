@@ -112,13 +112,13 @@ export function AgentSessions({ snapshot, loading, now, onSelect, onOutput, head
               <TableCell className="mono tone-amber">{issue.held ? "On hold" : issue.expedited ? "Queued" : retryDelay(issue.due_at, now)}</TableCell>
               <TableCell className="mono">{number(issue.attempt)}</TableCell>
               <TableCell className="reason">{issue.held ? "Issue run limit reached" : issue.error || (issue.delivery ? "Pull request delivery queued" : "Continuation")}</TableCell>
-              <TableCell className="text-right">{issue.held && <Button type="button" variant="secondary" size="sm" disabled={!canRunOnce}
+              <TableCell className="text-right"><div className="flex flex-wrap justify-end gap-2">{issue.held && <Button type="button" variant="secondary" size="sm" disabled={!canRunOnce}
                 aria-label={`Run ${issue.issue_identifier} once`} onClick={() => onRunOnce(issue.issue_identifier)}>Run once</Button>}
                 {failure && <Button type="button" variant="secondary" size="sm" aria-haspopup="dialog"
                 aria-label={`View latest failure log for ${issue.issue_identifier}`}
                 onClick={(event) => onSelect(issue.issue_identifier, event.currentTarget, issue.issue_title, issue.issue_url, failure.id)}>
                 View log <ChevronRight aria-hidden="true" />
-              </Button>}</TableCell>
+              </Button>}</div></TableCell>
             </TableRow>
           })}</TableBody>
         </Table> : <Empty icon={Hourglass} title="The retry queue is clear" detail="Sessions waiting to resume will appear here." />}
