@@ -6,6 +6,7 @@ mod ledger;
 mod orchestrator;
 mod process;
 mod remote;
+mod session_log;
 mod tracker;
 mod worker;
 mod workspace;

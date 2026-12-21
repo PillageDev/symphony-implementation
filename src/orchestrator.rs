@@ -25,6 +25,7 @@ use crate::{
     config::{Config, GitHubRepository, RepositoryRoutes},
     ledger::{Ledger, UsageTotals},
     remote::RemoteWorker,
+    session_log::{FailureLog, FailureSummary, MAX_FAILURES},
     tracker::{Issue, Tracker, TrackerError, contains_state, normalize_name},
     worker::{Monitor, Worker},
     workspace::{Workspace, WorkspaceIssue, WorkspaceSettings},
@@ -43,6 +44,7 @@ pub struct Snapshot {
     pub state: Value,
     pub issues: HashMap<String, Value>,
     pub tracker: Option<Tracker>,
+    pub failure_logs: Arc<VecDeque<FailureLog>>,
 }
 
 pub struct RepositoryUpdate {
@@ -333,6 +335,11 @@ pub struct Orchestrator {
     candidates: Option<CandidateSnapshot>,
     flow: RunFlow,
     dashboard_history: DashboardHistory,
+    failure_logs: Arc<VecDeque<FailureLog>>,
+    failure_sequence: u64,
+    failure_dirty: bool,
+    failure_read_only: bool,
+    failure_storage_error: Option<&'static str>,
     history: HashMap<String, KnownIssue>,
     history_order: VecDeque<String>,
     events: VecDeque<Activity>,
@@ -374,6 +381,15 @@ impl Orchestrator {
             workspace.repositories = routes;
             workspace.dashboard_routes = true;
         }
+        let (mut failure_logs, failure_read_only) =
+            match ledger.load_session_failures::<VecDeque<FailureLog>>() {
+                Ok(logs) => (logs.unwrap_or_default(), false),
+                Err(_) => {
+                    tracing::warn!("Could not read saved session failures");
+                    (VecDeque::new(), true)
+                }
+            };
+        failure_logs.truncate(MAX_FAILURES);
         let tracker = Tracker::new(Tracker::client()?, config.clone());
         Ok(Self {
             config,
@@ -388,6 +404,11 @@ impl Orchestrator {
             candidates: None,
             flow: RunFlow::new(),
             dashboard_history: DashboardHistory::new(),
+            failure_logs: Arc::new(failure_logs),
+            failure_sequence: 0,
+            failure_dirty: false,
+            failure_read_only,
+            failure_storage_error: failure_read_only.then_some("Saved failure logs could not be loaded. New logs are available for this service run."),
             history: HashMap::new(),
             history_order: VecDeque::new(),
             events: VecDeque::new(),
@@ -976,13 +997,16 @@ impl Orchestrator {
         let (id, result) = match result {
             Ok((task, (issue, result))) => {
                 self.worker_ids.remove(&task);
-                (issue, result.map_err(|error| error.to_string()))
+                (issue, result)
             }
             Err(error) => {
                 let Some(issue) = self.worker_ids.remove(&error.id()) else {
                     return;
                 };
-                (issue, Err("Worker task stopped unexpectedly".into()))
+                (
+                    issue,
+                    Err(anyhow::anyhow!("Worker task stopped unexpectedly")),
+                )
             }
         };
         self.collect_telemetry();
@@ -1008,20 +1032,29 @@ impl Orchestrator {
             self.release(&entry.issue, "Issue is no longer eligible");
             return;
         }
-        let failure = match entry.stop {
-            Some(Stop::Stalled) => Some("Agent inactivity timeout".into()),
-            Some(Stop::Budget) => Some("Token budget reached".into()),
+        let forced = match entry.stop {
+            Some(Stop::Stalled) => Some("Agent inactivity timeout"),
+            Some(Stop::Budget) => Some("Token budget reached"),
             Some(Stop::Shutdown | Stop::Terminal | Stop::Released) => return,
-            None => result.err(),
-        };
-        let failure = failure.or_else(|| {
-            entry
+            None => entry
                 .original_config
                 .agent
                 .max_tokens_per_run
                 .filter(|limit| entry.usage.total_tokens >= *limit)
-                .map(|_| "Per-run token budget reached".into())
-        });
+                .map(|_| "Per-run token budget reached"),
+        };
+        let error = result.err();
+        let failure = if forced.is_some() || error.is_some() {
+            let forced = forced.or_else(|| {
+                error
+                    .as_ref()
+                    .filter(|error| error.to_string() == "Worker task stopped unexpectedly")
+                    .map(|_| "Worker task stopped unexpectedly")
+            });
+            Some(self.record_failure(&entry, error.as_ref(), forced))
+        } else {
+            None
+        };
         let attempt = if failure.is_some() {
             entry.attempt.unwrap_or(0).saturating_add(1)
         } else {
@@ -1036,6 +1069,70 @@ impl Orchestrator {
             },
         );
         self.retry(entry.issue, entry.original_config, attempt, failure);
+    }
+
+    fn record_failure(
+        &mut self,
+        entry: &Running,
+        error: Option<&anyhow::Error>,
+        forced: Option<&str>,
+    ) -> String {
+        let (stage, reason, entries) = entry.monitor.diagnostics.report(error, forced);
+        self.failure_sequence = self.failure_sequence.wrapping_add(1);
+        let ended_at = Utc::now();
+        let id = crate::process::random_id().unwrap_or_else(|_| {
+            format!(
+                "{}-{}",
+                self.dashboard_history.started_at.timestamp_micros(),
+                self.failure_sequence
+            )
+        });
+        let summary = FailureSummary {
+            id,
+            issue_identifier: entry.issue.identifier.clone(),
+            session_id: entry.session_id.clone(),
+            attempt: self
+                .history
+                .get(&entry.issue.id)
+                .map_or(1, |known| known.attempts),
+            started_at: entry.started_at,
+            ended_at,
+            stage,
+            reason: reason.clone(),
+        };
+        tracing::warn!(
+            issue_identifier = %summary.issue_identifier, failure_id = %summary.id,
+            attempt = summary.attempt, stage = %summary.stage, reason = %summary.reason,
+            "Worker attempt failed"
+        );
+        let logs = Arc::make_mut(&mut self.failure_logs);
+        logs.push_front(FailureLog { summary, entries });
+        logs.truncate(MAX_FAILURES);
+        self.failure_dirty = true;
+        self.checkpoint_failures();
+        reason
+    }
+
+    fn checkpoint_failures(&mut self) {
+        if !self.failure_dirty || self.failure_read_only {
+            return;
+        }
+        if self
+            .ledger
+            .save_session_failures(self.failure_logs.as_ref())
+            .is_ok()
+        {
+            self.failure_dirty = false;
+            self.failure_storage_error = None;
+        } else {
+            if self.failure_storage_error.is_none() {
+                tracing::warn!(
+                    "Could not save session failure logs; retrying at the next checkpoint"
+                );
+            }
+            self.failure_storage_error =
+                Some("Failure logs could not be saved. Symphony will retry.");
+        }
     }
 
     fn retry(
@@ -1240,6 +1337,7 @@ impl Orchestrator {
     }
 
     fn checkpoint(&mut self) {
+        self.checkpoint_failures();
         if self.ledger_dirty {
             match self.ledger.save(self.totals) {
                 Ok(()) => {
@@ -1635,7 +1733,15 @@ impl Orchestrator {
             "run_flow": self.flow.view(),
             "usage_history": self.dashboard_history.usage_view(now),
             "completed_sessions": self.dashboard_history.sessions,
+            "failed_sessions": self.failure_logs.iter().map(|log| &log.summary).collect::<Vec<_>>(),
+            "failure_log_storage_error": self.failure_storage_error,
         });
+        let mut latest_failures = HashMap::new();
+        for log in self.failure_logs.iter() {
+            latest_failures
+                .entry(log.summary.issue_identifier.as_str())
+                .or_insert(log.summary.id.as_str());
+        }
         let mut issues = HashMap::new();
         for (id, record) in &self.history {
             let active = self.running.get(id);
@@ -1651,7 +1757,7 @@ impl Orchestrator {
                 "attempts": { "restart_count": record.attempts.saturating_sub(1),
                     "current_retry_attempt": record.retry_attempt },
                 "running": active.map(Running::view), "retry": retry.map(Retry::view),
-                "logs": { "codex_session_logs": [] },
+                "latest_failure_id": latest_failures.get(issue.identifier.as_str()),
                 "recent_events": record.events, "last_error": record.last_error,
                 "tracked": { "state": issue.state, "labels": issue.labels, "priority": issue.priority },
             });
@@ -1666,6 +1772,7 @@ impl Orchestrator {
                             "issue_identifier": issue.issue_identifier, "issue_id": issue.issue_id,
                             "issue_title": issue.issue_title, "issue_url": issue.issue_url,
                             "repository": issue.repository, "status": "queued",
+                            "latest_failure_id": latest_failures.get(issue.issue_identifier.as_str()),
                             "tracked": { "state": issue.state, "priority": issue.priority },
                         })
                     });
@@ -1675,6 +1782,7 @@ impl Orchestrator {
             state,
             issues,
             tracker: Some(self.tracker.clone()),
+            failure_logs: self.failure_logs.clone(),
         }));
     }
 }

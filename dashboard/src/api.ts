@@ -36,6 +36,21 @@ export interface CompletedSession extends IssueSummary {
   tokens: Tokens
 }
 
+export interface SessionFailureSummary {
+  id: string
+  issue_identifier: string
+  session_id?: string | null
+  attempt: number
+  started_at: string
+  ended_at: string
+  stage: string
+  reason: string
+}
+
+export interface SessionFailure extends SessionFailureSummary {
+  entries: { at: string; message: string }[]
+}
+
 export interface UsageHistory {
   started_at: string
   bucket_seconds: number
@@ -93,6 +108,8 @@ export interface Snapshot {
   retrying: RetryingIssue[]
   codex_totals: Tokens & { seconds_running: number }
   completed_sessions?: CompletedSession[]
+  failed_sessions?: SessionFailureSummary[]
+  failure_log_storage_error?: string | null
   usage_history?: UsageHistory
   rate_limits?: unknown
   auth_required?: boolean
@@ -128,7 +145,7 @@ export interface IssueDetails extends Partial<IssueSummary> {
   retry?: RetryingIssue | null
   recent_events?: ActivityEvent[]
   last_error?: string | null
-  logs?: { codex_session_logs?: { label: string; path?: string; url?: string | null }[] }
+  latest_failure_id?: string | null
 }
 
 export class ApiError extends Error {

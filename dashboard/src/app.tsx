@@ -196,9 +196,9 @@ export function App() {
     }
   }
 
-  function selectIssue(identifier: string, source: HTMLElement, title?: string, url?: string | null) {
+  function selectIssue(identifier: string, source: HTMLElement, title?: string, url?: string | null, failureId?: string) {
     issueTrigger.current = source
-    setSelection({ identifier, title, url })
+    setSelection({ identifier, title, url, failureId })
   }
 
   const connected = resource.status === "ready"

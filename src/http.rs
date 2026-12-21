@@ -94,6 +94,7 @@ pub async fn bind(
     };
     let api = Router::new()
         .route("/state", get(state_view))
+        .route("/session-failures/{id}", get(session_failure))
         .route("/{identifier}", get(issue_view))
         .route("/refresh", post(refresh_now))
         .route("/dispatch/pause", put(set_dispatch_pause))
@@ -265,6 +266,22 @@ fn chat_error(error: ChatError) -> Response {
         ChatError::Upstream(_) => (StatusCode::BAD_GATEWAY, "chat_upstream_error"),
     };
     api_error(status, code, error.message())
+}
+
+async fn session_failure(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    let snapshot = app.snapshots.borrow();
+    if let Some(log) = snapshot
+        .failure_logs
+        .iter()
+        .find(|log| log.summary.id == id)
+    {
+        return Json(log).into_response();
+    }
+    api_error(
+        StatusCode::NOT_FOUND,
+        "failure_log_not_found",
+        "This session failure log is no longer available.",
+    )
 }
 
 async fn issue_view(State(app): State<AppState>, Path(identifier): Path<String>) -> Response {

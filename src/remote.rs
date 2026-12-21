@@ -20,6 +20,7 @@ use crate::{
     agent::AppServer,
     config::{Config, GitHubRepository, Hooks},
     process::{ProcessGroup, random_id},
+    session_log::{Diagnostics, Phase, Source, StderrCapture},
     workspace::{Workspace, WorkspaceIssue, WorkspaceSettings},
 };
 
@@ -104,6 +105,7 @@ struct Channel {
     child: ProcessGroup,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
+    stderr: Option<StderrCapture>,
 }
 
 pub struct WorkerStream {
@@ -112,6 +114,7 @@ pub struct WorkerStream {
     pub stdout: BufReader<ChildStdout>,
     pub cwd: String,
     pub git_dir: PathBuf,
+    pub stderr: Option<StderrCapture>,
 }
 
 impl RemoteWorker {
@@ -162,6 +165,7 @@ impl RemoteWorker {
         mut issue: WorkspaceIssue,
         app_server: AppServer,
         cancel: &CancellationToken,
+        diagnostics: &Diagnostics,
     ) -> Result<WorkerStream> {
         if issue.repository.is_none()
             && !config
@@ -183,7 +187,7 @@ impl RemoteWorker {
         let (mut channel, ready) = tokio::select! {
             biased;
             _ = cancel.cancelled() => bail!("remote session cancelled while connecting"),
-            result = timeout(deadline, self.request(config, operation, true)) => {
+            result = timeout(deadline, self.request(config, operation, true, Some(diagnostics))) => {
                 result.context("remote worker timed out preparing a worktree")??
             }
         };
@@ -205,6 +209,7 @@ impl RemoteWorker {
             stdout: channel.stdout,
             cwd,
             git_dir,
+            stderr: channel.stderr,
         })
     }
 
@@ -244,7 +249,7 @@ impl RemoteWorker {
         deadline: Duration,
     ) -> Result<Reply> {
         timeout(deadline, async {
-            let (mut channel, reply) = self.request(config, operation, false).await?;
+            let (mut channel, reply) = self.request(config, operation, false, None).await?;
             ensure!(
                 channel.child.wait().await?.success(),
                 "remote worker did not exit cleanly"
@@ -260,8 +265,9 @@ impl RemoteWorker {
         config: &Config,
         operation: Operation,
         keep_open: bool,
+        diagnostics: Option<&Diagnostics>,
     ) -> Result<(Channel, Reply)> {
-        let mut channel = self.connect()?;
+        let mut channel = self.connect(diagnostics)?;
         let request = Request {
             version: VERSION,
             root: self.root.clone(),
@@ -269,25 +275,42 @@ impl RemoteWorker {
             secret_env: config.tracker.secret_env.clone(),
             operation,
         };
-        let stdin = channel
-            .stdin
-            .as_mut()
-            .context("remote worker stdin is unavailable")?;
-        write_frame(stdin, &request)
-            .await
-            .context("could not send remote workspace request")?;
-        if !keep_open {
-            drop(channel.stdin.take());
+        let exchange = async {
+            let stdin = channel.stdin.as_mut().context("remote worker stdin is unavailable")?;
+            write_frame(stdin, &request).await.context("could not send remote workspace request")?;
+            if !keep_open {
+                drop(channel.stdin.take());
+            }
+            let reply = read_frame(&mut channel.stdout).await
+                .context("no valid SSH worker response; check connectivity, SSH key, pinned host key, and worker installation")?;
+            if let Reply::Failed { stage } = reply {
+                if let Some(log) = diagnostics {
+                    match stage {
+                        Stage::Workspace => log.remote_phase_hint(Phase::Workspace),
+                        Stage::Launch => log.remote_phase_hint(Phase::Startup),
+                        _ => {}
+                    }
+                }
+                bail!(stage.message());
+            }
+            Ok(reply)
+        }.await;
+        if exchange.is_err()
+            && let Some(diagnostics) = diagnostics
+        {
+            if let Ok(Ok(status)) = timeout(Duration::from_millis(200), channel.child.wait()).await
+                && !status.success()
+            {
+                diagnostics.exit(Source::Ssh, status);
+            }
+            if let Some(stderr) = channel.stderr.take() {
+                stderr.finish().await;
+            }
         }
-        let reply = read_frame(&mut channel.stdout).await
-            .context("no valid SSH worker response; check connectivity, SSH key, pinned host key, and worker installation")?;
-        if let Reply::Failed { stage } = reply {
-            bail!(stage.message());
-        }
-        Ok((channel, reply))
+        Ok((channel, exchange?))
     }
 
-    fn connect(&self) -> Result<Channel> {
+    fn connect(&self, diagnostics: Option<&Diagnostics>) -> Result<Channel> {
         let mut command = Command::new("ssh");
         command.env_clear();
         if let Some(path) = env::var_os("PATH") {
@@ -336,8 +359,13 @@ impl RemoteWorker {
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(if diagnostics.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
         let mut child = ProcessGroup::spawn(&mut command).context("could not start SSH client")?;
+        let stderr = diagnostics.and_then(|log| log.capture(child.stderr.take(), Source::Ssh));
         let stdin = child.stdin.take();
         let stdout = BufReader::new(
             child
@@ -349,6 +377,7 @@ impl RemoteWorker {
             child,
             stdin,
             stdout,
+            stderr,
         })
     }
 }
@@ -400,11 +429,12 @@ pub async fn serve() -> Result<()> {
     }
     let mut secret_env = request.secret_env;
     secret_env.extend(["LINEAR_API_KEY".into(), "LINEAR_API_KEY_FILE".into()]);
-    let settings = WorkspaceSettings {
+    let mut settings = WorkspaceSettings {
         root: request.root,
         hooks: request.hooks,
         secret_env,
         worktrees: true,
+        diagnostics: None,
     };
     match request.operation {
         Operation::List => {
@@ -425,6 +455,7 @@ pub async fn serve() -> Result<()> {
             write_frame(&mut stdout, &reply).await
         }
         Operation::Open { issue, app_server } => {
+            settings.diagnostics = Some(Diagnostics::remote());
             serve_session(stdin, stdout, &settings, &issue, &app_server).await
         }
     }
@@ -457,6 +488,9 @@ async fn serve_session(
     let result = async {
         // The controller sends no app-server data until it receives Ready. An early
         // EOF therefore cancels any checkout or setup still in progress.
+        if let Some(log) = &settings.diagnostics {
+            log.phase(Phase::Workspace);
+        }
         let prepared = tokio::select! {
             biased;
             _ = stdin.fill_buf() => { cancel.cancel(); return Ok(()) }
@@ -496,6 +530,10 @@ async fn run_app_server(
     app_server: &AppServer,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    let diagnostics = settings.diagnostics.as_ref();
+    if let Some(log) = diagnostics {
+        log.phase(Phase::BeforeRun);
+    }
     let setup = tokio::select! {
         biased;
         _ = stdin.fill_buf() => { cancel.cancel(); return Ok(()) }
@@ -525,6 +563,9 @@ async fn run_app_server(
     if cancel.is_cancelled() {
         return Ok(());
     }
+    if let Some(log) = diagnostics {
+        log.phase(Phase::Startup);
+    }
     let Ok(mut child) = app_server.spawn(&path, &temp, &settings.secret_env) else {
         return write_frame(
             stdout,
@@ -534,18 +575,29 @@ async fn run_app_server(
         )
         .await;
     };
+    let stderr = diagnostics.and_then(|log| log.capture(child.stderr.take(), Source::Codex));
     let mut child_in = child.stdin.take().context("Codex stdin is unavailable")?;
     let mut child_out = child.stdout.take().context("Codex stdout is unavailable")?;
     write_frame(stdout, &Reply::Ready { cwd, git_dir }).await?;
-    tokio::select! {
+    let output_closed = tokio::select! {
         biased;
-        _ = cancel.cancelled() => {},
-        _ = io::copy(stdin, &mut child_in) => {},
-        _ = io::copy(&mut child_out, stdout) => {},
-    }
+        _ = cancel.cancelled() => false,
+        _ = io::copy(stdin, &mut child_in) => false,
+        result = io::copy(&mut child_out, stdout) => result.is_ok(),
+    };
     drop(child_in);
+    if output_closed
+        && let Ok(Ok(status)) = timeout(Duration::from_millis(150), child.wait()).await
+        && !status.success()
+        && let Some(log) = diagnostics
+    {
+        log.exit(Source::Codex, status);
+    }
     child.terminate();
     let _ = timeout(Duration::from_secs(3), child.wait()).await;
+    if let Some(stderr) = stderr {
+        stderr.finish().await;
+    }
     Ok(())
 }
 

@@ -127,10 +127,27 @@ impl Ledger {
         &self,
         limit: usize,
     ) -> Result<Option<T>> {
+        self.read_bounded_json("chat-threads", limit)
+            .context("Could not read chat history")
+    }
+
+    pub(crate) fn load_session_failures<T: DeserializeOwned>(&self) -> Result<Option<T>> {
+        self.read_bounded_json("session-failures", 2 * 1024 * 1024)
+    }
+
+    pub(crate) fn save_session_failures(&self, logs: &impl Serialize) -> Result<()> {
+        self.write_json("session-failures", logs)
+    }
+
+    fn read_bounded_json<T: DeserializeOwned>(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> Result<Option<T>> {
         let file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.root.join("chat-threads.json"))
+            .open(self.root.join(format!("{name}.json")))
         {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -139,11 +156,11 @@ impl Ledger {
         let metadata = file.metadata()?;
         ensure!(
             metadata.is_file() && metadata.len() <= limit as u64,
-            "Invalid chat history file"
+            "Invalid state file"
         );
         serde_json::from_reader(file.take(limit as u64))
             .map(Some)
-            .context("Could not read chat history")
+            .context("Could not read state file")
     }
 
     pub(crate) fn save_thread_history(&self, data: &[u8]) -> Result<()> {
