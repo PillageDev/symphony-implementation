@@ -69,17 +69,19 @@ export function AgentSessions({ snapshot, loading, now, onSelect, heading }: {
                 Issue details <ChevronRight aria-hidden="true" />
               </Button>
             </header>
-            <div className="session-facts">
-              <StatusBadge tone={active.stopping ? "warning" : active.session_id ? "success" : "muted"}>
-                {active.stopping ? "Stopping" : active.session_id ? "Running" : "Starting"}
-              </StatusBadge>
-              <span><strong className="mono">{number(active.tokens.total_tokens)}</strong> tokens</span>
-              <span><strong className="mono">{number(active.turn_count)}</strong> turns</span>
-              {active.model && <span className="mono">{active.model}</span>}
-            </div>
-            <div className="session-events">
-              {events.length || latest ? <ActivityList events={latest ? [latest, ...events] : events} />
-                : <Empty icon={Activity} title={eventLabel(active.last_event)} detail="Updates for this session will appear here." />}
+            <div className="selection-reveal" key={active.issue_id}>
+              <div className="session-facts">
+                <StatusBadge tone={active.stopping ? "warning" : active.session_id ? "success" : "muted"}>
+                  {active.stopping ? "Stopping" : active.session_id ? "Running" : "Starting"}
+                </StatusBadge>
+                <span><strong className="mono">{number(active.tokens.total_tokens)}</strong> tokens</span>
+                <span><strong className="mono">{number(active.turn_count)}</strong> turns</span>
+                {active.model && <span className="mono">{active.model}</span>}
+              </div>
+              <div className="session-events">
+                {events.length || latest ? <ActivityList events={latest ? [latest, ...events] : events} />
+                  : <Empty icon={Activity} title={eventLabel(active.last_event)} detail="Updates for this session will appear here." />}
+              </div>
             </div>
           </section>
         </div> : <div className="panel"><Empty icon={Terminal} title="No agents running" detail="Sessions appear when Symphony dispatches an issue." /></div>}

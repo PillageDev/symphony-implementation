@@ -11,6 +11,7 @@ import { age, number } from "@/format"
 import { ChatBlockView, ChatInline, ChatReferences, type ChatBlock, type Source } from "./chat-blocks"
 import { type SelectIssue } from "./operations"
 import { Button } from "./ui/button"
+import { Disclosure } from "./ui/collapsible"
 import { SidebarTrigger } from "./ui/sidebar"
 import { ThreadActionDialog, ThreadActions, type ThreadAction } from "./thread-actions"
 import { Spinner } from "./ui/spinner"
@@ -504,26 +505,28 @@ export function OperatorChat({ active, available, connected, snapshot, now, onUn
   return (
     <div className="threads-page" data-drawer={drawerOpen ? "open" : "closed"}>
       <aside className="threads-drawer" id="threads-drawer" aria-labelledby="threads-heading" inert={!drawerOpen}>
-        <div className="threads-drawer-content">
-          <header><h1 id="threads-heading">Threads</h1>
-            <Button type="button" variant="ghost" size="icon" aria-label="New thread" title="New thread" disabled={!canChangeThreads}
-              onClick={() => { chooseThread(null); setSearch(""); input.current?.focus() }}><SquarePen aria-hidden="true" /></Button>
-          </header>
-          <label className="threads-search"><Search size={15} aria-hidden="true" />
-            <span className="sr-only">Search threads</span>
-            <input type="search" placeholder="Search…" value={search} onChange={(event) => setSearch(event.target.value)} />
-          </label>
-          <div className="threads-list">
-            {!thread && !search && <button type="button" className="thread-list-button" aria-current="true" disabled={!canChangeThreads} onClick={() => input.current?.focus()}>New thread</button>}
-            {visibleThreads.map((item) => <ThreadActions key={item.id} title={item.title} disabled={!canChangeThreads}
-              onAction={(action) => openThreadAction(action, item)}>
-              <button type="button" className="thread-list-button" disabled={!canChangeThreads}
-                aria-current={item.id === threadId ? "true" : undefined} onClick={() => chooseThread(item.id)}>
-                <span title={item.title}>{item.title}</span>
-                <time className="mono" dateTime={new Date(item.updatedAt).toISOString()}>{age(new Date(item.updatedAt).toISOString(), now)}</time>
-              </button>
-            </ThreadActions>)}
-            {search && !visibleThreads.length && <p>No matching threads.</p>}
+        <div className="threads-drawer-clip">
+          <div className="threads-drawer-content">
+            <header><h1 id="threads-heading">Threads</h1>
+              <Button type="button" variant="ghost" size="icon" aria-label="New thread" title="New thread" disabled={!canChangeThreads}
+                onClick={() => { chooseThread(null); setSearch(""); input.current?.focus() }}><SquarePen aria-hidden="true" /></Button>
+            </header>
+            <label className="threads-search"><Search size={15} aria-hidden="true" />
+              <span className="sr-only">Search threads</span>
+              <input type="search" placeholder="Search…" value={search} onChange={(event) => setSearch(event.target.value)} />
+            </label>
+            <div className="threads-list">
+              {!thread && !search && <button type="button" className="thread-list-button" aria-current="true" disabled={!canChangeThreads} onClick={() => input.current?.focus()}>New thread</button>}
+              {visibleThreads.map((item) => <ThreadActions key={item.id} title={item.title} disabled={!canChangeThreads}
+                onAction={(action) => openThreadAction(action, item)}>
+                <button type="button" className="thread-list-button" disabled={!canChangeThreads}
+                  aria-current={item.id === threadId ? "true" : undefined} onClick={() => chooseThread(item.id)}>
+                  <span title={item.title}>{item.title}</span>
+                  <time className="mono" dateTime={new Date(item.updatedAt).toISOString()}>{age(new Date(item.updatedAt).toISOString(), now)}</time>
+                </button>
+              </ThreadActions>)}
+              {search && !visibleThreads.length && <p>No matching threads.</p>}
+            </div>
           </div>
         </div>
       </aside>
@@ -573,17 +576,24 @@ export function OperatorChat({ active, available, connected, snapshot, now, onUn
                   <article className="thread-assistant" aria-label="Symphony reply">
                     <span className="thread-avatar" aria-hidden="true"><span /></span>
                     <div>
-                      {reply.lookups && reply.lookups.length > 0 && <details className="thread-lookups">
-                        <summary><span className="chat-dot" data-tone="success" />{number(reply.lookups.length)} {reply.lookups.length === 1 ? "tool call" : "tool calls"} <ChevronRight size={13} /></summary>
-                        <ul>{reply.lookups.map(({ tool, ok }, lookupIndex) => <li key={lookupIndex}>{tool} · {ok ? "Complete" : "Unavailable"}</li>)}</ul>
-                      </details>}
-                      {reply.answer && <p className="thread-answer"><ChatInline text={reply.answer} /></p>}
-                      {reply.blocks?.map((block, part) => <ChatBlockView key={part} block={block} />)}
-                      {reply.sources.length > 0 && <div className="thread-sources" aria-label="Sources">
-                        {reply.sources.map((source) => <SourceLink key={source.url} {...source} />)}
-                      </div>}
-                      {proposal && <ApprovalCard proposal={proposal} decision={decision} busy={!canChangeThreads || !connected}
-                        available={Boolean(proposal.id) && turn.selected === turn.variants.length - 1} onDecide={(approve) => void decide(turn, proposal, approve)} />}
+                      <div className="thread-reply-body selection-reveal" key={turn.selected}>
+                        {reply.lookups && reply.lookups.length > 0 && <Disclosure className="thread-lookups" trigger={
+                          <button type="button" className="thread-lookups-toggle">
+                            <span className="chat-dot" data-tone="success" />
+                            {number(reply.lookups.length)} {reply.lookups.length === 1 ? "tool call" : "tool calls"}
+                            <ChevronRight className="disclosure-caret" size={13} aria-hidden="true" />
+                          </button>
+                        }>
+                          <ul>{reply.lookups.map(({ tool, ok }, lookupIndex) => <li key={lookupIndex}>{tool} · {ok ? "Complete" : "Unavailable"}</li>)}</ul>
+                        </Disclosure>}
+                        {reply.answer && <p className="thread-answer"><ChatInline text={reply.answer} /></p>}
+                        {reply.blocks?.map((block, part) => <ChatBlockView key={part} block={block} />)}
+                        {reply.sources.length > 0 && <div className="thread-sources" aria-label="Sources">
+                          {reply.sources.map((source) => <SourceLink key={source.url} {...source} />)}
+                        </div>}
+                        {proposal && <ApprovalCard proposal={proposal} decision={decision} busy={!canChangeThreads || !connected}
+                          available={Boolean(proposal.id) && turn.selected === turn.variants.length - 1} onDecide={(approve) => void decide(turn, proposal, approve)} />}
+                      </div>
                       <div className="thread-reply-actions">
                         <div className="thread-tools">
                           {latest && <Button type="button" variant="ghost" size="sm" disabled={disabled} onClick={() => void regenerate(turn, index)}>

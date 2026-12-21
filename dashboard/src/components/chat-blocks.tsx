@@ -1,5 +1,5 @@
 import {
-  ArrowRight, CheckCircle2, Circle, Code, FileText, GitCommitHorizontal,
+  ArrowRight, CheckCircle2, ChevronRight, Circle, Code, FileText, GitCommitHorizontal,
   GitPullRequest, LoaderCircle, Monitor, Terminal, XCircle,
 } from "lucide-react"
 import { createContext, useContext, useId } from "react"
@@ -7,6 +7,7 @@ import { createContext, useContext, useId } from "react"
 import { safeLink } from "@/api"
 import { number } from "@/format"
 import type { SelectIssue } from "./operations"
+import { Disclosure } from "./ui/collapsible"
 
 export type Source = { label: string; url: string }
 type Tone = "success" | "warning" | "error" | "info" | "muted"
@@ -97,10 +98,14 @@ function MiniChart({ label, points }: Extract<ChatBlock, { kind: "chart" }>) {
     <div className="chat-chart-axis mono" aria-hidden="true">
       {points.filter((_, index) => labels.has(index)).map(({ label: tick }, index) => <span key={index}>{tick}</span>)}
     </div>
-    <details className="chat-chart-data"><summary>Chart data</summary>
+    <Disclosure className="chat-chart-data" trigger={
+      <button type="button" className="chat-chart-toggle">
+        <ChevronRight className="disclosure-caret" size={13} aria-hidden="true" /> Chart data
+      </button>
+    }>
       <table><tbody>{points.map(({ label: point, value }, index) =>
         <tr key={index}><th scope="row">{point}</th><td className="mono">{number(value)}</td></tr>)}</tbody></table>
-    </details>
+    </Disclosure>
   </div>
 }
 

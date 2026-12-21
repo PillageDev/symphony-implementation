@@ -28,6 +28,7 @@
   transition: border-color var(--motion-fast) ease;
 }
 .threads-page[data-drawer="closed"] .threads-drawer { border-color: transparent; }
+.threads-drawer-clip { height: 100%; min-height: 0; overflow: clip; }
 .threads-drawer-content {
   width: 260px;
   height: 100%;
@@ -192,10 +193,15 @@
   width: 12px; height: 12px; border: 1px solid var(--muted-foreground); border-radius: 5px;
   background: radial-gradient(circle, var(--foreground) 1.5px, transparent 2px);
 }
-.thread-assistant > div { display: grid; gap: 12px; min-width: 0; }
+.thread-assistant > div, .thread-reply-body { display: grid; gap: 12px; min-width: 0; }
 .thread-lookups { color: var(--muted-foreground); font: 12px var(--font-mono); }
-.thread-lookups summary { display: flex; width: fit-content; align-items: center; gap: 7px; list-style: none; }
-.thread-lookups[open] summary svg { transform: rotate(90deg); }
+.thread-lookups-toggle, .chat-chart-toggle {
+  display: flex; width: fit-content; align-items: center; gap: 7px; min-height: 26px;
+  border-radius: 5px; transition: color var(--motion-fast) ease;
+}
+.thread-lookups-toggle:hover, .thread-lookups-toggle[aria-expanded="true"], .chat-chart-toggle:hover {
+  color: var(--foreground);
+}
 .thread-lookups ul { padding: 7px 12px; margin-top: 6px; border-inline-start: 1px solid var(--border); }
 .thread-lookups li + li { margin-top: 4px; }
 .thread-sources { display: flex; flex-wrap: wrap; gap: 7px 12px; font-size: 12px; }
@@ -207,7 +213,7 @@
 .thread-reply-actions { justify-content: space-between; flex-wrap: wrap; }
 .thread-variants { font-size: 12px; color: var(--muted-foreground); }
 .thread-variants button { width: 27px; height: 27px; }
-.thread-pending { display: flex; align-items: center; gap: 9px; font-size: 13px; color: var(--muted-foreground); }
+.thread-pending { animation: motion-in var(--motion-panel) ease both; display: flex; align-items: center; gap: 9px; font-size: 13px; color: var(--muted-foreground); }
 
 .thread-composer { position: relative; padding: 0 31px 24px; }
 .thread-compose-box { display: grid; min-width: 0; padding: 12px; border-radius: 13px; background: var(--card); border: 1px solid var(--border); }
@@ -244,6 +250,7 @@
   border: 1px solid var(--border); border-radius: 8px; background: var(--muted); font-size: 12px;
   overflow-wrap: anywhere;
 }
+.thread-compose-box .chat-attachment, .thread-mentions { animation: menu-in var(--motion-panel) var(--motion-ease) both; }
 .chat-attachment svg, .chat-attachment small { flex-shrink: 0; color: var(--muted-foreground); }
 .chat-attachment small { font-size: 11px; }
 .thread-mentions {
@@ -327,14 +334,18 @@
 .chat-approval-actions { justify-content: flex-end; flex-wrap: wrap; padding: 5px 10px 0; }
 .chat-approval-result { padding: 5px 12px 0; font-size: 12px; }
 @media (max-width: 950px) {
-  .threads-page { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
-  .threads-page { transition: none; }
-  .threads-page[data-drawer="open"] { grid-template-rows: auto minmax(0, 1fr); }
-  .threads-page[data-drawer="closed"] { grid-template-columns: minmax(0, 1fr); }
-  .threads-page[data-drawer="closed"] .threads-drawer { display: none; }
-  .threads-drawer { border-inline-end: 0; border-bottom: 1px solid var(--border); }
-  .threads-drawer-content { width: 100%; height: auto; max-height: 32dvh; transition: none; }
-  .threads-page[data-drawer="open"] .threads-drawer-content { animation: dashboard-enter var(--motion-panel) var(--motion-ease); }
+  .threads-page, .threads-page[data-drawer="closed"] {
+    grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); transition: none;
+  }
+  .threads-drawer {
+    display: grid; grid-template-rows: 1fr;
+    border-inline-end: 0; border-bottom: 1px solid var(--border);
+    transition: grid-template-rows var(--motion-drawer) var(--motion-ease), border-color var(--motion-fast) ease;
+  }
+  .threads-page[data-drawer="closed"] .threads-drawer { grid-template-rows: 0fr; }
+  .threads-drawer-clip { height: auto; }
+  .threads-drawer-content { width: 100%; height: auto; max-height: 32dvh; }
+  .threads-page[data-drawer="closed"] .threads-drawer-content { translate: 0 -5px; }
   .thread-header { padding-inline: 16px; min-height: 61px; }
   .thread-content, .thread-composer { padding-inline: 16px; }
   .thread-mentions { inset-inline-start: 16px; width: min(390px, calc(100% - 32px)); }
