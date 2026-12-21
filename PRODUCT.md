@@ -37,7 +37,7 @@ Symphony is a self-hosted orchestration service. A repository-owned workflow con
 
 Chat uses the service's `CODEX_API_KEY` or `OPENAI_API_KEY` and optional `OPENAI_BASE_URL`. The endpoint must support the Responses API with function calling. Set `SYMPHONY_CHAT_MODEL` to a model available at that endpoint. The default is `gpt-5.4-mini`.
 
-Live Linear reads use `LINEAR_API_KEY` and respect `LINEAR_PROJECT_SLUG` for issue and project access. Give the key issue write or comment permissions for the actions operators should be able to approve. Chat sends the question and relevant Symphony and Linear data to the configured model. Conversation history stays in the current dashboard tab.
+Live Linear reads use `LINEAR_API_KEY` and respect `LINEAR_PROJECT_SLUG` for issue and project access. Give the key issue write or comment permissions for the actions operators should be able to approve. Chat sends the question and relevant Symphony and Linear data to the configured model. Threads, replies, and their text attachments are saved in Symphony’s state volume and shared across authenticated dashboard sessions. Saved proposals keep their previews and outcomes. Applying a proposal after reloading requires a fresh approval.
 
 ## Run coding sessions
 

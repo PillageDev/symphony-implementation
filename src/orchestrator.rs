@@ -350,7 +350,7 @@ pub struct Orchestrator {
     poll_error: Option<String>,
     reload_error: Option<String>,
     ledger_error: Option<String>,
-    ledger: Ledger,
+    ledger: Arc<Ledger>,
     totals: UsageTotals,
     ledger_dirty: bool,
     rate_limits: Option<(DateTime<Utc>, Value)>,
@@ -405,13 +405,17 @@ impl Orchestrator {
             poll_error: None,
             reload_error: None,
             ledger_error: None,
-            ledger,
+            ledger: Arc::new(ledger),
             totals,
             ledger_dirty: false,
             rate_limits: None,
             dispatch_paused: false,
             shutting_down: false,
         })
+    }
+
+    pub fn ledger(&self) -> Arc<Ledger> {
+        self.ledger.clone()
     }
 
     pub async fn run(mut self, shutdown: CancellationToken) -> Result<()> {

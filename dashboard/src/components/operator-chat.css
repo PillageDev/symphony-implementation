@@ -167,6 +167,10 @@
   background: var(--card); color: var(--foreground); font-size: 12px;
 }
 .thread-copy-status:empty { display: none; }
+.thread-save-notice {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  margin-bottom: 8px; color: var(--amber); font-size: 13px;
+}
 .thread-error { padding: 5px 0 9px; color: var(--destructive); font-size: 13px; }
 .chat-attachments { display: flex; flex-wrap: wrap; gap: 5px; min-width: 0; }
 .chat-attachment {

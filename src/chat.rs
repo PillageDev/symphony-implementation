@@ -20,6 +20,7 @@ use crate::{
     },
 };
 
+pub(crate) mod history;
 mod presentation;
 #[cfg(test)]
 mod tests;

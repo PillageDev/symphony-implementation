@@ -101,6 +101,7 @@ async fn run() -> Result<()> {
             refresh,
             dashboard_updates,
             Arc::new(chat::Chat::new(&config)?),
+            Arc::new(chat::history::ThreadHistory::new(service.ledger())),
         )
         .await?;
         tracing::info!(address = %listener.local_addr()?, "HTTP dashboard listening");

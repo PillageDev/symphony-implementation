@@ -167,7 +167,7 @@ pub(super) enum Block {
 }
 
 impl Block {
-    fn usable(&self) -> bool {
+    pub(super) fn usable(&self) -> bool {
         match self {
             Self::Issue { issue } => !issue.id.is_empty() && !issue.label.is_empty(),
             Self::IssueList { issues, .. } => !issues.is_empty() && issues.len() <= 20,

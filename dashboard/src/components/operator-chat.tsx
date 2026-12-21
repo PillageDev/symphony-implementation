@@ -17,7 +17,7 @@ import { Spinner } from "./ui/spinner"
 import "./operator-chat.css"
 
 type Proposal = {
-  id: string
+  id?: string
   operation: string
   target: string
   url: string | null
@@ -34,7 +34,7 @@ type Decision = { text: string; url?: string | null }
 type Variant = { reply: Reply; decision?: Decision }
 type Attachment = { name: string; text: string }
 type Turn = { id: string; question: string; files: Attachment[]; variants: Variant[]; selected: number }
-type Thread = { id: string; title: string; updatedAt: number; turns: Turn[] }
+type Thread = { id: string; title: string; updatedAt: number; turns: Turn[]; revision?: number }
 type Pending = { question: string; files: Attachment[] }
 type WriteResult = { message: string; url: string | null }
 
@@ -118,7 +118,7 @@ function ApprovalCard({ proposal, decision, busy, available, onDecide }: {
     </div> : available ? <div className="chat-approval-actions">
       <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={() => onDecide(false)}>Dismiss</Button>
       <Button type="button" className="surface-action" size="sm" disabled={busy} onClick={() => onDecide(true)}>Apply in Linear</Button>
-    </div> : <p className="chat-detail">Approval is available on the latest reply.</p>}
+    </div> : <p className="chat-detail">{proposal.id ? "Approval is available on the latest reply." : "Request a fresh approval to apply this change."}</p>}
   </div>
 }
 
@@ -132,6 +132,12 @@ export function OperatorChat({ available, connected, snapshot, now, onUnauthoriz
   onIssue: SelectIssue
 }) {
   const [threads, setThreads] = useState<Thread[]>([])
+  const [historyLoaded, setHistoryLoaded] = useState(false)
+  const [historyError, setHistoryError] = useState("")
+  const [historyAttempt, setHistoryAttempt] = useState(0)
+  const [saving, setSaving] = useState(false)
+  const [unsaved, setUnsaved] = useState<Thread | null>(null)
+  const [saveError, setSaveError] = useState<{ text: string; conflict: boolean } | null>(null)
   const [threadId, setThreadId] = useState<string | null>(null)
   const [search, setSearch] = useState("")
   const [drawer, setDrawer] = useState<boolean | null>(null)
@@ -150,8 +156,9 @@ export function OperatorChat({ available, connected, snapshot, now, onUnauthoriz
   const upload = useRef<HTMLInputElement>(null)
   const thread = threads.find((item) => item.id === threadId)
   const turns = thread?.turns ?? []
-  const busy = Boolean(pending || workingOn)
-  const disabled = busy || !available || !connected
+  const busy = Boolean(pending || workingOn || saving)
+  const canChangeThreads = historyLoaded && !busy && !unsaved
+  const disabled = !canChangeThreads || !available || !connected
   const issues = new Map<string, IssueSummary>()
   for (const issue of [...(snapshot?.running ?? []), ...(snapshot?.retrying ?? []), ...(snapshot?.dispatch_queue?.issues ?? [])]) {
     issues.set(issue.issue_identifier, issue)
@@ -160,6 +167,27 @@ export function OperatorChat({ available, connected, snapshot, now, onUnauthoriz
   const matches = [...issues.values()].filter((issue) => issue.issue_identifier.toLowerCase().includes(mentionText.toLowerCase())).slice(0, 6)
   const visibleThreads = [...threads].sort((a, b) => b.updatedAt - a.updatedAt)
     .filter((item) => item.title.toLowerCase().includes(search.trim().toLowerCase()))
+
+  useEffect(() => {
+    if (!connected || historyLoaded) return
+    const controller = new AbortController()
+    const load = async () => {
+      setHistoryError("")
+      try {
+        const saved = await request<Thread[]>("chat/threads", { signal: controller.signal })
+        if (controller.signal.aborted) return
+        setThreads(saved)
+        setThreadId([...saved].sort((a, b) => b.updatedAt - a.updatedAt)[0]?.id ?? null)
+        setHistoryLoaded(true)
+      } catch (cause) {
+        if (controller.signal.aborted) return
+        if (cause instanceof ApiError && cause.status === 401) onUnauthorized()
+        else setHistoryError(cause instanceof ApiError ? cause.message : "Couldn’t load saved threads.")
+      }
+    }
+    void load()
+    return () => controller.abort()
+  }, [connected, historyAttempt, historyLoaded, onUnauthorized])
 
   useEffect(() => onThreadCount(threads.length), [threads.length, onThreadCount])
 
@@ -191,18 +219,71 @@ export function OperatorChat({ available, connected, snapshot, now, onUnauthoriz
     if (id && compact) setDrawer(false)
   }
 
-  function forkThread() {
-    if (!thread || busy) return
+  function putLocalThread(updated: Thread) {
+    setThreads((past) => past.some((item) => item.id === updated.id)
+      ? past.map((item) => item.id === updated.id ? updated : item)
+      : [...past, updated])
+  }
+
+  async function persistThread(updated: Thread) {
+    putLocalThread(updated)
+    setUnsaved(updated)
+    setSaving(true)
+    setSaveError(null)
+    try {
+      const { revision, ...record } = updated
+      const saved = await request<{ revision: number }>(`chat/threads/${encodeURIComponent(updated.id)}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ revision: revision ?? null, thread: record }),
+      })
+      putLocalThread({ ...updated, revision: saved.revision })
+      setUnsaved(null)
+      return true
+    } catch (cause) {
+      setSaveError({
+        text: cause instanceof ApiError ? cause.message : "Couldn’t save this thread.",
+        conflict: cause instanceof ApiError && cause.status === 409,
+      })
+      return false
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function saveConflictAsNew() {
+    if (!unsaved || busy) return
+    const original = unsaved.id
+    const copy = {
+      id: crypto.randomUUID(), title: `${unsaved.title} (copy)`, updatedAt: Date.now(),
+      turns: detachedTurns(unsaved.turns),
+    }
+    setThreadId(copy.id)
+    if (await persistThread(copy)) {
+      try {
+        const saved = await request<Thread[]>("chat/threads")
+        const prior = saved.find((item) => item.id === original)
+        if (prior) putLocalThread(prior)
+      } catch {
+        // Both copies are already saved. The next history load will refresh the original.
+      }
+    }
+  }
+
+  async function forkThread() {
+    if (!thread || !canChangeThreads) return
     const id = crypto.randomUUID()
-    setThreads((past) => [...past, { id, title: `${thread.title} (fork)`, updatedAt: Date.now(), turns: detachedTurns(turns) }])
     chooseThread(id)
+    await persistThread({ id, title: `${thread.title} (fork)`, updatedAt: Date.now(), turns: detachedTurns(turns) })
     input.current?.focus()
   }
 
-  function updateTurn(id: string, update: (turn: Turn) => Turn) {
-    setThreads((past) => past.map((item) => item.id === threadId
-      ? { ...item, updatedAt: Date.now(), turns: item.turns.map((turn) => turn.id === id ? update(turn) : turn) }
-      : item))
+  async function updateTurn(id: string, update: (turn: Turn) => Turn) {
+    if (!thread) return
+    await persistThread({
+      ...thread, updatedAt: Date.now(),
+      turns: thread.turns.map((turn) => turn.id === id ? update(turn) : turn),
+    })
   }
 
   async function replyTo(question: string, context: Turn[], attachments: Attachment[]) {
@@ -241,12 +322,13 @@ export function OperatorChat({ available, connected, snapshot, now, onUnauthoriz
     try {
       const reply = await replyTo(question, context, files)
       const next: Turn = { id: crypto.randomUUID(), question, files, variants: [{ reply }], selected: 0 }
-      const updated = { id, title: existing?.title ?? threadTitle(question), updatedAt: Date.now(), turns: [...context, next] }
-      setThreads((past) => existing ? past.map((item) => item.id === id ? updated : item) : [...past, updated])
+      const updated = { id, revision: existing?.revision, title: existing?.title ?? threadTitle(question),
+        updatedAt: Date.now(), turns: [...context, next] }
       setThreadId(id)
       setDraft("")
       setFiles([])
       setEdit(null)
+      await persistThread(updated)
     } catch (cause) {
       handleError(cause, "Couldn’t complete the chat request. Try again.")
     } finally {
@@ -261,7 +343,7 @@ export function OperatorChat({ available, connected, snapshot, now, onUnauthoriz
     setMessage("")
     try {
       const reply = await replyTo(turn.question, turns.slice(0, index), turn.files)
-      updateTurn(turn.id, (current) => ({
+      await updateTurn(turn.id, (current) => ({
         ...current, variants: [...current.variants, { reply }], selected: current.variants.length,
       }))
     } catch (cause) {
@@ -272,7 +354,7 @@ export function OperatorChat({ available, connected, snapshot, now, onUnauthoriz
   }
 
   async function decide(turn: Turn, proposal: Proposal, approve: boolean) {
-    if (busy) return
+    if (!canChangeThreads || !proposal.id) return
     setWorkingOn(proposal.id)
     setError("")
     try {
@@ -282,7 +364,7 @@ export function OperatorChat({ available, connected, snapshot, now, onUnauthoriz
         body: JSON.stringify({ proposal_id: proposal.id, approve }),
       }, 40_000)
       const decision = result ? { text: result.message, url: result.url } : { text: "Proposal dismissed." }
-      updateTurn(turn.id, (current) => ({
+      await updateTurn(turn.id, (current) => ({
         ...current, variants: current.variants.map((variant) => variant.reply.proposal?.id === proposal.id
           ? { ...variant, decision } : variant),
       }))
@@ -360,7 +442,7 @@ export function OperatorChat({ available, connected, snapshot, now, onUnauthoriz
       </> : <>
         <aside className="threads-drawer" id="threads-drawer" aria-labelledby="threads-heading">
           <header><h1 id="threads-heading">Threads</h1>
-            <Button type="button" variant="ghost" size="icon" aria-label="New thread" title="New thread" disabled={busy}
+            <Button type="button" variant="ghost" size="icon" aria-label="New thread" title="New thread" disabled={!canChangeThreads}
               onClick={() => { chooseThread(null); setSearch(""); input.current?.focus() }}><SquarePen aria-hidden="true" /></Button>
           </header>
           <label className="threads-search"><Search size={15} aria-hidden="true" />
@@ -368,8 +450,8 @@ export function OperatorChat({ available, connected, snapshot, now, onUnauthoriz
             <input type="search" placeholder="Search…" value={search} onChange={(event) => setSearch(event.target.value)} />
           </label>
           <div className="threads-list">
-            {!thread && !search && <button type="button" aria-current="true" disabled={busy} onClick={() => input.current?.focus()}>New thread</button>}
-            {visibleThreads.map((item) => <button type="button" key={item.id} disabled={busy}
+            {!thread && !search && <button type="button" aria-current="true" disabled={!canChangeThreads} onClick={() => input.current?.focus()}>New thread</button>}
+            {visibleThreads.map((item) => <button type="button" key={item.id} disabled={!canChangeThreads}
               aria-current={item.id === threadId ? "true" : undefined} onClick={() => chooseThread(item.id)}>
               <span title={item.title}>{item.title}</span>
               <time className="mono" dateTime={new Date(item.updatedAt).toISOString()}>{age(new Date(item.updatedAt).toISOString(), now)}</time>
@@ -392,7 +474,7 @@ export function OperatorChat({ available, connected, snapshot, now, onUnauthoriz
               <Button type="button" variant="ghost" size="sm" aria-label="Components" onClick={() => setGallery(true)}>
                 <LayoutGrid aria-hidden="true" /><span>Components</span>
               </Button>
-              {thread && <Button type="button" variant="ghost" size="sm" aria-label="Fork thread" disabled={busy} onClick={forkThread}>
+              {thread && <Button type="button" variant="ghost" size="sm" aria-label="Fork thread" disabled={!canChangeThreads} onClick={() => void forkThread()}>
                 <GitFork aria-hidden="true" /><span>Fork</span>
               </Button>}
             </div>
@@ -401,8 +483,11 @@ export function OperatorChat({ available, connected, snapshot, now, onUnauthoriz
             <div className="thread-content">
               {!turns.length && !pending && <div className="thread-empty">
                 <h3>Ask Symphony about your project</h3>
-                <p>{available ? "Check progress, compare sessions, or prepare a Linear change for review."
-                  : connected ? "Set CODEX_API_KEY or OPENAI_API_KEY to enable chat." : "Waiting for Symphony to connect."}</p>
+                <p>{!connected ? "Waiting for Symphony to connect."
+                  : !historyLoaded ? historyError || "Loading saved threads…"
+                  : available ? "Check progress, compare sessions, or prepare a Linear change for review."
+                  : "Set CODEX_API_KEY or OPENAI_API_KEY to enable chat."}</p>
+                {historyError && <Button type="button" variant="secondary" onClick={() => setHistoryAttempt((attempt) => attempt + 1)}>Retry loading threads</Button>}
                 {available && <div>{suggestions.map((suggestion) => <Button key={suggestion} type="button" variant="secondary"
                   disabled={disabled} onClick={() => void send(suggestion)}>{suggestion}</Button>)}</div>}
               </div>}
@@ -432,8 +517,8 @@ export function OperatorChat({ available, connected, snapshot, now, onUnauthoriz
                         {reply.sources.length > 0 && <div className="thread-sources" aria-label="Sources">
                           {reply.sources.map((source) => <SourceLink key={source.url} {...source} />)}
                         </div>}
-                        {proposal && <ApprovalCard proposal={proposal} decision={decision} busy={busy || !connected}
-                          available={turn.selected === turn.variants.length - 1} onDecide={(approve) => void decide(turn, proposal, approve)} />}
+                        {proposal && <ApprovalCard proposal={proposal} decision={decision} busy={!canChangeThreads || !connected}
+                          available={Boolean(proposal.id) && turn.selected === turn.variants.length - 1} onDecide={(approve) => void decide(turn, proposal, approve)} />}
                         <div className="thread-reply-actions">
                           <div className="thread-tools">
                             {latest && <Button type="button" variant="ghost" size="sm" disabled={disabled} onClick={() => void regenerate(turn, index)}>
@@ -444,11 +529,11 @@ export function OperatorChat({ available, connected, snapshot, now, onUnauthoriz
                             </Button>
                           </div>
                           {turn.variants.length > 1 && <div className="thread-variants">
-                            <Button type="button" size="icon" variant="ghost" aria-label="Previous reply" disabled={busy || turn.selected === 0}
-                              onClick={() => updateTurn(turn.id, (current) => ({ ...current, selected: current.selected - 1 }))}><ChevronLeft /></Button>
+                            <Button type="button" size="icon" variant="ghost" aria-label="Previous reply" disabled={!canChangeThreads || turn.selected === 0}
+                              onClick={() => void updateTurn(turn.id, (current) => ({ ...current, selected: current.selected - 1 }))}><ChevronLeft /></Button>
                             <span className="mono">{turn.selected + 1} / {turn.variants.length}</span>
-                            <Button type="button" size="icon" variant="ghost" aria-label="Next reply" disabled={busy || turn.selected === turn.variants.length - 1}
-                              onClick={() => updateTurn(turn.id, (current) => ({ ...current, selected: current.selected + 1 }))}><ChevronRight /></Button>
+                            <Button type="button" size="icon" variant="ghost" aria-label="Next reply" disabled={!canChangeThreads || turn.selected === turn.variants.length - 1}
+                              onClick={() => void updateTurn(turn.id, (current) => ({ ...current, selected: current.selected + 1 }))}><ChevronRight /></Button>
                           </div>}
                         </div>
                       </div>
@@ -468,6 +553,13 @@ export function OperatorChat({ available, connected, snapshot, now, onUnauthoriz
           </div>
           <form className="thread-composer" onSubmit={submit}>
             {error && <p role="alert" className="thread-error">{error}</p>}
+            {saveError && <div className="thread-save-notice" role="alert">
+              <span>{saveError.text} Your changes are still open here.</span>
+              {unsaved && (saveError.conflict
+                ? <Button type="button" size="sm" variant="secondary" disabled={busy || !connected} onClick={() => void saveConflictAsNew()}>Save as new thread</Button>
+                : <Button type="button" size="sm" variant="secondary" disabled={busy || !connected} onClick={() => void persistThread(unsaved)}>Retry save</Button>)}
+            </div>}
+            {saving && <p className="thread-copy-status" role="status">Saving thread…</p>}
             <p className="thread-copy-status" role="status">{message}</p>
             {mention && <div className="thread-mentions" role="group" aria-label="Mention an issue">
               {matches.length ? matches.map((issue) => <button key={issue.issue_identifier} type="button" onClick={() => addMention(issue)}>

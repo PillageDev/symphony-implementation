@@ -1,5 +1,5 @@
 import { ArrowRight, Eye, EyeOff, GitBranch, KeyRound, RefreshCw } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import type { CSSProperties, FormEvent, ReactNode } from "react"
 import { ApiError, request, useResource } from "./api"
 import type { Snapshot } from "./api"
@@ -201,6 +201,10 @@ export function App() {
   }
 
   const connected = resource.status === "ready"
+  const lockDashboard = useCallback(() => {
+    setLocked(true)
+    setSelection(null)
+  }, [])
   const paused = snapshot?.dispatch_paused === true
 
   if (needsAuth) {
@@ -253,7 +257,7 @@ export function App() {
         <section hidden={!showChat} aria-label="Operator chat">
           <OperatorChat available={snapshot?.chat_available === true} connected={connected} snapshot={snapshot} now={now}
             onThreadCount={setThreadCount} onIssue={selectIssue}
-            onUnauthorized={() => { setLocked(true); setSelection(null) }} />
+            onUnauthorized={lockDashboard} />
         </section>
         {showDispatch && <div className="dispatch-stack">
           {snapshot?.repository_settings?.awaiting_routes && <Alert>
