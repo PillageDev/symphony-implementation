@@ -19,6 +19,7 @@ use crate::{
     config::Config,
     process::{self, ProcessGroup},
     remote::{RemoteWorker, WorkerStream},
+    session_log::{Diagnostics, Phase, Source, StderrCapture},
     workspace::WorkspaceIssue,
 };
 
@@ -69,6 +70,7 @@ struct Transport {
     cwd: String,
     git_dir: Option<PathBuf>,
     shutdown_timeout: Option<Duration>,
+    stderr: Option<StderrCapture>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -109,6 +111,8 @@ pub struct Session {
     usage: Option<TokenUsage>,
     canonical_usage_seen: bool,
     events: EventSink,
+    diagnostics: Diagnostics,
+    stderr: Option<StderrCapture>,
 }
 
 impl Session {
@@ -119,10 +123,19 @@ impl Session {
         title: &str,
         cancel: &CancellationToken,
         events: EventSink,
+        diagnostics: Diagnostics,
     ) -> Result<Self> {
         let api_key = login_key(config);
-        let launch = Self::launch(config, workspace, temp_directory, api_key.is_some(), cancel);
-        Self::connect(config, title, api_key, cancel, events, launch).await
+        diagnostics.phase(Phase::Startup);
+        let launch = Self::launch(
+            config,
+            workspace,
+            temp_directory,
+            api_key.is_some(),
+            cancel,
+            &diagnostics,
+        );
+        Self::connect(config, title, api_key, cancel, events, launch, diagnostics).await
     }
 
     pub async fn start_remote(
@@ -132,14 +145,17 @@ impl Session {
         title: &str,
         cancel: &CancellationToken,
         events: EventSink,
+        diagnostics: Diagnostics,
     ) -> Result<Self> {
         let api_key = login_key(config);
+        diagnostics.phase(Phase::Remote);
         let launch = worker
             .open(
                 config,
                 issue,
                 AppServer::new(config, api_key.is_some()),
                 cancel,
+                &diagnostics,
             )
             .await
             .map(
@@ -149,18 +165,23 @@ impl Session {
                      stdout,
                      cwd,
                      git_dir,
+                     stderr,
                  }| Transport {
                     child,
                     stdin,
                     stdout,
                     cwd,
                     git_dir: Some(git_dir),
+                    stderr,
                     shutdown_timeout: Some(
                         Duration::from_millis(config.hooks.timeout_ms) + Duration::from_secs(4),
                     ),
                 },
             );
-        Self::connect(config, title, api_key, cancel, events, launch).await
+        if launch.is_ok() {
+            diagnostics.phase(Phase::Startup);
+        }
+        Self::connect(config, title, api_key, cancel, events, launch, diagnostics).await
     }
 
     pub fn workspace(&self) -> &Path {
@@ -174,6 +195,7 @@ impl Session {
         cancel: &CancellationToken,
         events: EventSink,
         launch: Result<Transport>,
+        diagnostics: Diagnostics,
     ) -> Result<Self> {
         let Transport {
             child,
@@ -182,6 +204,7 @@ impl Session {
             cwd,
             git_dir,
             shutdown_timeout,
+            stderr,
         } = match launch {
             Ok(transport) => transport,
             Err(error) => {
@@ -223,6 +246,8 @@ impl Session {
             usage: None,
             canonical_usage_seen: false,
             events,
+            diagnostics,
+            stderr,
         };
         if let Err(error) = session
             .initialize(config, title, api_key.as_deref(), cancel)
@@ -241,6 +266,7 @@ impl Session {
         temp_directory: &Path,
         ephemeral_auth: bool,
         cancel: &CancellationToken,
+        diagnostics: &Diagnostics,
     ) -> Result<Transport> {
         if cancel.is_cancelled() {
             bail!("turn_cancelled: the worker was cancelled before launch");
@@ -258,6 +284,7 @@ impl Session {
             temp_directory,
             &config.tracker.secret_env,
         )?;
+        let stderr = diagnostics.capture(child.stderr.take(), Source::Codex);
         let stdin = child
             .stdin
             .take()
@@ -275,6 +302,7 @@ impl Session {
             cwd,
             git_dir: None,
             shutdown_timeout: None,
+            stderr,
         })
     }
 
@@ -429,14 +457,19 @@ impl Session {
     }
 
     pub async fn shutdown(mut self) {
-        if let Some(deadline) = self.shutdown_timeout {
+        let exited = if let Some(deadline) = self.shutdown_timeout {
             drop(self.stdin);
-            if timeout(deadline, self.child.wait()).await.is_ok() {
-                return;
-            }
+            timeout(deadline, self.child.wait()).await.is_ok()
+        } else {
+            false
+        };
+        if !exited {
+            self.child.terminate();
+            let _ = timeout(Duration::from_secs(3), self.child.wait()).await;
         }
-        self.child.terminate();
-        let _ = timeout(Duration::from_secs(3), self.child.wait()).await;
+        if let Some(stderr) = self.stderr.take() {
+            stderr.finish().await;
+        }
     }
 
     async fn request(
@@ -464,6 +497,8 @@ impl Session {
             if message.get("method").is_none() && message["id"].as_u64() == Some(id) {
                 if let Some(error) = message.get("error") {
                     let code = error["code"].as_i64().unwrap_or(-32603);
+                    self.diagnostics
+                        .request_rejected(method, code, error["message"].as_str());
                     bail!("response_error: {method} rejected the request (JSON-RPC code {code})");
                 }
                 return message.get("result").cloned().ok_or_else(|| {
@@ -527,6 +562,14 @@ impl Session {
                 .await
                 .ok()
                 .and_then(Result::ok);
+                if let Some(status) = status {
+                    let source = if self.shutdown_timeout.is_some() {
+                        Source::Ssh
+                    } else {
+                        Source::Codex
+                    };
+                    self.diagnostics.exit(source, status);
+                }
                 if status.and_then(|status| status.code()) == Some(127) {
                     bail!("codex_not_found: the configured command was not found");
                 }
@@ -591,6 +634,9 @@ impl Session {
                 if !self.turn_in_flight && self.last_turn_id.as_deref() == Some(id) {
                     return Ok(());
                 }
+                if let Some(error) = params.pointer("/turn/error") {
+                    self.record_provider_error(error);
+                }
                 let status = match params.pointer("/turn/status").and_then(Value::as_str) {
                     Some("completed") => TurnStatus::Completed,
                     Some("interrupted" | "cancelled" | "canceled") => TurnStatus::Interrupted,
@@ -642,6 +688,13 @@ impl Session {
                 self.emit_activity("notification", "Codex is editing files");
             }
             "item/started" | "item/completed" => {
+                if method == "item/completed"
+                    && params.pointer("/item/type").and_then(Value::as_str)
+                        == Some("commandExecution")
+                    && let Some(code) = params.pointer("/item/exitCode").and_then(Value::as_i64)
+                {
+                    self.diagnostics.command_failed(code);
+                }
                 let summary = match params.pointer("/item/type").and_then(Value::as_str) {
                     Some("commandExecution") if method == "item/completed" => "A command finished",
                     Some("commandExecution") => "Codex is running a command",
@@ -655,10 +708,25 @@ impl Session {
                 };
                 self.emit_activity("notification", summary);
             }
-            "error" => self.emit_activity("notification", "The app-server reported an error"),
+            "error" => {
+                self.record_provider_error(&params["error"]);
+                self.emit_activity("notification", "The app-server reported an error");
+            }
             _ => self.emit_activity("notification", "Received an app-server update"),
         }
         Ok(())
+    }
+
+    fn record_provider_error(&self, error: &Value) {
+        self.diagnostics
+            .classified_provider_error(error["message"].as_str());
+        if let Some(info) = error["codexErrorInfo"].as_object() {
+            for detail in info.values() {
+                if let Some(status) = detail["httpStatusCode"].as_u64() {
+                    self.diagnostics.http(status);
+                }
+            }
+        }
     }
 
     async fn handle_request(
@@ -825,8 +893,8 @@ impl AppServer {
             .env("TMPDIR", temp_directory)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            // Keep child diagnostics and potentially sensitive context out of the protocol and logs.
-            .stderr(Stdio::null());
+            // Drain separately; only classified diagnostics leave this process.
+            .stderr(Stdio::piped());
         ProcessGroup::spawn(&mut command).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 anyhow!("codex_not_found: unable to launch the configured shell")

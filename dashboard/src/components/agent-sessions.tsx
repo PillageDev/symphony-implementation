@@ -1,9 +1,9 @@
-import { Activity, ChevronRight, History, Hourglass, Terminal } from "lucide-react"
+import { Activity, ChevronRight, CircleAlert, History, Hourglass, Terminal } from "lucide-react"
 import { useState, type ReactNode } from "react"
 
 import type { IssueSummary, Snapshot } from "@/api"
 import { age, duration, eventLabel, number, retryDelay, time } from "@/format"
-import { ActivityList, Empty, StatusBadge, type SelectIssue } from "./operations"
+import { ActivityList, Empty, Notice, StatusBadge, type SelectIssue } from "./operations"
 import { Button } from "./ui/button"
 import { Skeleton } from "./ui/skeleton"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./ui/table"
@@ -27,6 +27,7 @@ export function AgentSessions({ snapshot, loading, now, onSelect, heading }: {
   const running = snapshot?.running ?? []
   const retrying = snapshot?.retrying ?? []
   const completed = snapshot?.completed_sessions ?? []
+  const failed = snapshot?.failed_sessions ?? []
   const active = running.find((issue) => issue.issue_id === selectedId) ?? running[0]
   const events = active
     ? (snapshot?.recent_events ?? []).filter((event) => event.issue_identifier === active.issue_identifier && Date.parse(event.at) >= Date.parse(active.started_at))
@@ -43,6 +44,7 @@ export function AgentSessions({ snapshot, loading, now, onSelect, heading }: {
       {heading(<TabsList aria-label="Session state">
         <TabsTrigger value="running">Running <span className="tone-mint">{number(running.length)}</span></TabsTrigger>
         <TabsTrigger value="retrying">Retry <span className="tone-amber">{number(retrying.length)}</span></TabsTrigger>
+        <TabsTrigger value="failed">Failed <span className="text-destructive">{number(failed.length)}</span></TabsTrigger>
         <TabsTrigger value="completed">Completed <span>{number(snapshot.completed_sessions?.length)}</span></TabsTrigger>
       </TabsList>)}
       <TabsContent value="running">
@@ -99,6 +101,32 @@ export function AgentSessions({ snapshot, loading, now, onSelect, heading }: {
             <TableCell className="reason">{issue.error || "Continuation"}</TableCell>
           </TableRow>)}</TableBody>
         </Table> : <Empty icon={Hourglass} title="The retry queue is clear" detail="Sessions waiting to resume will appear here." />}
+      </TabsContent>
+      <TabsContent value="failed" className="panel">
+        {snapshot.failure_log_storage_error && <div className="p-4"><Notice>{snapshot.failure_log_storage_error}</Notice></div>}
+        {failed.length > 0 ? <Table aria-label="Failed sessions" className="ops-table">
+          <TableHeader><TableRow>
+            <TableHead scope="col">Issue</TableHead><TableHead scope="col">Attempt</TableHead>
+            <TableHead scope="col">Failure</TableHead><TableHead scope="col">Ended</TableHead>
+            <TableHead scope="col" className="text-right">Action</TableHead>
+          </TableRow></TableHeader>
+          <TableBody>{failed.map((failure) => <TableRow key={failure.id}>
+            <TableCell className="mono">{failure.issue_identifier}</TableCell>
+            <TableCell className="mono">{number(failure.attempt)}</TableCell>
+            <TableCell className="reason">
+              <span className="block">{failure.reason}</span>
+              <span className="block text-xs text-muted-foreground">{failure.stage}</span>
+            </TableCell>
+            <TableCell className="mono"><time dateTime={failure.ended_at} title={new Date(failure.ended_at).toLocaleString()}>{time(failure.ended_at)}</time></TableCell>
+            <TableCell className="text-right">
+              <Button type="button" variant="secondary" size="sm" aria-haspopup="dialog"
+                aria-label={`View failure log for ${failure.issue_identifier}, attempt ${failure.attempt}`}
+                onClick={(event) => onSelect(failure.issue_identifier, event.currentTarget, undefined, undefined, failure.id)}>
+                View log <ChevronRight aria-hidden="true" />
+              </Button>
+            </TableCell>
+          </TableRow>)}</TableBody>
+        </Table> : <Empty icon={CircleAlert} title="No failed attempts recorded" detail="Failed starts and ended sessions with errors will appear here." />}
       </TabsContent>
       <TabsContent value="completed" className="panel">
         {completed.length > 0 ? <Table aria-label="Completed sessions" className="ops-table">

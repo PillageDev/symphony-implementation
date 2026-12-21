@@ -1,6 +1,6 @@
 import { FolderOpen, Terminal } from "lucide-react"
 import { safeLink, useResource } from "@/api"
-import type { IssueDetails } from "@/api"
+import type { IssueDetails, SessionFailure } from "@/api"
 import { age, eventLabel, number, retryDelay, time } from "@/format"
 import { ActivityList, Notice, StatusBadge, TrackerLink } from "./operations"
 import { ScrollArea } from "./ui/scroll-area"
@@ -11,6 +11,7 @@ export interface IssueSelection {
   identifier: string
   title?: string
   url?: string | null
+  failureId?: string
 }
 
 export function IssuePanel({ selection, now, onClose, restoreFocus }: {
@@ -19,10 +20,12 @@ export function IssuePanel({ selection, now, onClose, restoreFocus }: {
   onClose: () => void
   restoreFocus: () => void
 }) {
-  const resource = useResource<IssueDetails>(selection ? encodeURIComponent(selection.identifier) : null)
+  const resource = useResource<IssueDetails>(selection && !selection.failureId ? encodeURIComponent(selection.identifier) : null)
   const details = resource.data
+  const failureId = selection?.failureId ?? details?.latest_failure_id
+  const failure = useResource<SessionFailure>(failureId ? `session-failures/${encodeURIComponent(failureId)}` : null)
   const url = safeLink(details?.issue_url || selection?.url || details?.running?.issue_url || details?.retry?.issue_url)
-  const headline = details?.issue_title || selection?.title || details?.running?.issue_title || details?.retry?.issue_title || "Issue details"
+  const headline = selection?.failureId ? "Session failure log" : details?.issue_title || selection?.title || details?.running?.issue_title || details?.retry?.issue_title || "Issue details"
   const running = details?.running
   const retry = details?.retry
   const trackerState = details?.tracked?.state ?? running?.state
@@ -36,17 +39,21 @@ export function IssuePanel({ selection, now, onClose, restoreFocus }: {
         <SheetHeader className="detail-header">
           <div className="detail-id">{selection?.identifier}</div>
           <SheetTitle>{headline}</SheetTitle>
-          <SheetDescription>Session and workspace activity for this issue.</SheetDescription>
+          <SheetDescription>{selection?.failureId ? "Diagnostics for the failed attempt." : "Session and workspace activity for this issue."}</SheetDescription>
         </SheetHeader>
         <ScrollArea className="detail-scroll" viewportProps={{ tabIndex: 0, role: "region", "aria-label": "Issue details" }}>
           <div className="detail-content">
             {url && <TrackerLink url={url} />}
-            {resource.status === "loading" && (
+            {(selection?.failureId ? failure.status === "loading" : resource.status === "loading") && (
               <div className="loading-list" role="status" aria-label="Loading issue details">
                 <Skeleton className="h-10 w-full" /><Skeleton className="h-10 w-full" /><Skeleton className="h-10 w-full" />
               </div>
             )}
             {resource.error && <Notice>{resource.error.message}</Notice>}
+            {failure.error && <Notice>{failure.error.message}</Notice>}
+            {failure.data && <FailureDetails log={failure.data} previous={!selection?.failureId} />}
+            {failureId && failure.status === "loading" && !selection?.failureId
+              && <Skeleton className="h-20 w-full" aria-label="Loading the latest session failure log" />}
             {details && (
               <>
                 <section aria-labelledby="issue-session" className="detail-section">
@@ -82,17 +89,6 @@ export function IssuePanel({ selection, now, onClose, restoreFocus }: {
                   <h3><FolderOpen size={16} aria-hidden="true" /> Workspace</h3>
                   <code className="path-value">{details.workspace.path}</code>
                 </section>}
-                {!!details.logs?.codex_session_logs?.length && <section className="detail-section">
-                  <h3><Terminal size={16} aria-hidden="true" /> Session logs</h3>
-                  <ul className="session-logs">
-                    {details.logs.codex_session_logs.map((log, index) => {
-                      const logUrl = safeLink(log.url)
-                      return <li key={`${log.label}-${index}`}>{logUrl
-                        ? <a href={logUrl} target="_blank" rel="noreferrer">{log.label}</a>
-                        : <code>{log.path || log.label}</code>}</li>
-                    })}
-                  </ul>
-                </section>}
                 <section className="detail-section">
                   <h3>Recent events</h3>
                   {details.recent_events?.length ? <ActivityList events={details.recent_events} /> : <p className="usage-empty">No recent events for this issue.</p>}
@@ -103,5 +99,26 @@ export function IssuePanel({ selection, now, onClose, restoreFocus }: {
         </ScrollArea>
       </SheetContent>
     </Sheet>
+  )
+}
+
+function FailureDetails({ log, previous }: { log: SessionFailure; previous: boolean }) {
+  return (
+    <section className="detail-section failure-details" aria-label={previous ? "Latest failure log" : "Failure log"}>
+      <h3><Terminal size={16} aria-hidden="true" />{previous ? "Latest failure log" : "Failed attempt"} {number(log.attempt)}</h3>
+      <p className="mt-2 text-sm font-medium text-destructive">{log.reason}</p>
+      <dl className="detail-properties mt-3">
+        <div><dt>Stage</dt><dd>{log.stage}</dd></div>
+        <div><dt>Started</dt><dd><time dateTime={log.started_at}>{new Date(log.started_at).toLocaleString()}</time></dd></div>
+        <div><dt>Ended</dt><dd><time dateTime={log.ended_at}>{new Date(log.ended_at).toLocaleString()}</time></dd></div>
+        <div><dt>Session ID</dt><dd>{log.session_id ?? "No session ID was assigned"}</dd></div>
+      </dl>
+      {log.entries.length > 0 && <ol className="failure-entries mono mt-3 rounded-md border bg-background px-3 py-2 text-xs" aria-label="Diagnostic events">
+        {log.entries.map((entry, index) => <li key={index} className="flex items-start gap-3 py-1">
+          <time className="shrink-0 text-muted-foreground" dateTime={entry.at}>{time(entry.at)}</time>
+          <span className="min-w-0 break-words">{entry.message}</span>
+        </li>)}
+      </ol>}
+    </section>
   )
 }

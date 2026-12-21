@@ -14,6 +14,7 @@ use crate::{
     config::Config,
     orchestrator::is_runnable,
     remote::RemoteWorker,
+    session_log::{Diagnostics, Phase},
     tracker::{Issue, Tracker},
     workspace::{Workspace, WorkspaceIssue, WorkspaceSettings},
 };
@@ -36,6 +37,7 @@ pub struct Telemetry {
 pub struct Monitor {
     pub telemetry: Arc<Mutex<Telemetry>>,
     pub signal: Arc<Notify>,
+    pub diagnostics: Diagnostics,
 }
 
 impl Monitor {
@@ -43,6 +45,7 @@ impl Monitor {
         Self {
             telemetry: Arc::default(),
             signal,
+            diagnostics: Diagnostics::default(),
         }
     }
 
@@ -69,6 +72,7 @@ pub struct Worker {
 
 impl Worker {
     pub async fn run(mut self) -> Result<()> {
+        self.monitor.diagnostics.phase(Phase::Prompt);
         let prompt = self.config.render_prompt(&self.issue, self.attempt)?;
         let target = WorkspaceIssue::from(&self.issue);
         let title = format!("{}: {}", self.issue.identifier, self.issue.title);
@@ -80,6 +84,7 @@ impl Worker {
                 &title,
                 &self.cancel,
                 self.event_sink(),
+                self.monitor.diagnostics.clone(),
             )
             .await?;
             self.monitor
@@ -88,10 +93,13 @@ impl Worker {
             session.shutdown().await;
             return result;
         }
-        let settings = WorkspaceSettings::local(&self.config);
+        self.monitor.diagnostics.phase(Phase::Workspace);
+        let mut settings = WorkspaceSettings::local(&self.config);
+        settings.diagnostics = Some(self.monitor.diagnostics.clone());
         let workspace = Workspace::prepare(&settings, &target, &self.cancel).await?;
         self.monitor
             .update(|data| data.workspace = Some(workspace.path.clone()));
+        self.monitor.diagnostics.phase(Phase::BeforeRun);
         let result = match workspace.before_run(&settings, &self.cancel).await {
             Ok(()) => self.run_session(&workspace, &title, &prompt).await,
             Err(error) => Err(error),
@@ -113,6 +121,7 @@ impl Worker {
             title,
             &self.cancel,
             self.event_sink(),
+            self.monitor.diagnostics.clone(),
         )
         .await?;
         let result = self.run_turns(&mut session, prompt).await;
@@ -150,7 +159,10 @@ impl Worker {
     async fn run_turns(&mut self, session: &mut Session, prompt: &str) -> Result<()> {
         for turn in 0..self.config.agent.max_turns {
             let guidance = if turn == 0 { prompt } else { CONTINUE };
+            self.monitor.diagnostics.phase(Phase::Turn);
+            self.monitor.diagnostics.turn(turn + 1);
             session.turn(guidance, &self.cancel).await?;
+            self.monitor.diagnostics.phase(Phase::Tracker);
             let ids = [self.issue.id.clone()];
             let refreshed = tokio::select! {
                 _ = self.cancel.cancelled() => anyhow::bail!("Worker cancelled"),

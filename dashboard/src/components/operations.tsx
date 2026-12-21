@@ -53,7 +53,7 @@ export function Empty({ icon: Icon, title, detail }: { icon: LucideIcon; title: 
   )
 }
 
-export type SelectIssue = (identifier: string, source: HTMLElement, title?: string, url?: string | null) => void
+export type SelectIssue = (identifier: string, source: HTMLElement, title?: string, url?: string | null, failureId?: string) => void
 
 export function ActivityList({ events, onSelect }: { events: ActivityEvent[]; onSelect?: SelectIssue }) {
   const ordered = [...events].sort((a, b) => Date.parse(b.at) - Date.parse(a.at))

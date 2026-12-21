@@ -1,6 +1,7 @@
 use crate::{
     config::{Config, GitHubRepository, Hooks},
     process::{ProcessGroup, shell, sync_directory},
+    session_log::{Diagnostics, Hook, Source},
     tracker::Issue,
 };
 use anyhow::{Context, Result, ensure};
@@ -61,6 +62,7 @@ pub struct WorkspaceSettings {
     pub hooks: Hooks,
     pub secret_env: Vec<String>,
     pub worktrees: bool,
+    pub diagnostics: Option<Diagnostics>,
 }
 
 impl WorkspaceSettings {
@@ -70,6 +72,7 @@ impl WorkspaceSettings {
             hooks: config.hooks.clone(),
             secret_env: config.tracker.secret_env.clone(),
             worktrees: false,
+            diagnostics: None,
         }
     }
 }
@@ -411,7 +414,11 @@ impl Workspace {
             hook = name,
             "Running workspace hook"
         );
-        let result = self.run_hook(config, script, cancel).await;
+        let hook = Hook::from_name(name);
+        if let (Some(log), Some(hook)) = (&config.diagnostics, hook) {
+            log.hook(hook);
+        }
+        let result = self.run_hook(config, script, cancel, hook).await;
         if let Err(error) = &result {
             tracing::warn!(
                 issue_id = self.issue_id,
@@ -429,6 +436,7 @@ impl Workspace {
         config: &WorkspaceSettings,
         script: &str,
         cancel: &CancellationToken,
+        hook: Option<Hook>,
     ) -> Result<()> {
         ensure!(!cancel.is_cancelled(), "workspace hook cancelled");
         let path = self.validated_path()?;
@@ -452,11 +460,19 @@ impl Workspace {
                 command.env("SYMPHONY_REPOSITORY", repository);
             }
         }
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(
+            if config.diagnostics.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            },
+        );
         let mut process = ProcessGroup::spawn(&mut command).context("cannot start hook shell")?;
+        let stderr = config
+            .diagnostics
+            .as_ref()
+            .zip(hook)
+            .and_then(|(log, hook)| log.capture(process.stderr.take(), Source::Hook(hook)));
         let deadline = Duration::from_millis(config.hooks.timeout_ms);
         let result = tokio::select! {
             biased;
@@ -470,7 +486,15 @@ impl Workspace {
         if result.is_err() {
             let _ = tokio::time::timeout(Duration::from_secs(2), process.wait()).await;
         }
+        if let Some(stderr) = stderr {
+            stderr.finish().await;
+        }
         let status = result?;
+        if !status.success()
+            && let (Some(log), Some(hook)) = (&config.diagnostics, hook)
+        {
+            log.exit(Source::Hook(hook), status);
+        }
         ensure!(status.success(), "workspace hook exited with {status}");
         Ok(())
     }
