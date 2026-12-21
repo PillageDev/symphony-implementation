@@ -224,7 +224,7 @@ export function App() {
   }
 
   return (
-    <SidebarProvider className={`workspace-shell ${showDispatch ? "dispatch-workspace" : ""}`} style={{ "--sidebar-width": "15rem", "--sidebar-width-icon": "3.5rem" } as CSSProperties}>
+    <SidebarProvider className="workspace-shell" style={{ "--sidebar-width": "15rem", "--sidebar-width-icon": "3.5rem" } as CSSProperties}>
       <a href="#dashboard-content" className="skip-link" onClick={(event) => {
         event.preventDefault()
         main.current?.focus()
